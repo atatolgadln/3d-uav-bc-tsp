@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Agent / IDE / OS
+.agents/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Reference PDFs & generated plots
+*.pdf
+outputs/
