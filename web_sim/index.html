@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="tr">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>3D Real-World Drone Simülatörü — İEÜ Kampüsü</title>
-  <link rel="stylesheet" href="/static/style.css?v=5" />
+  <title>3D Real-World UAV Simulator — IEU Campus</title>
+  <link rel="stylesheet" href="/static/style.css?v=10" />
   <script type="importmap">
     {
       "imports": {
@@ -17,69 +17,81 @@
 <body>
   <div id="viewport"></div>
 
-  <!-- Üst Orta Canlı Manevra Göstergesi -->
+  <!-- Top Center Live Maneuver Banner -->
   <div id="maneuver-banner" class="hud-panel maneuver-banner">
     <span class="pulse-dot"></span>
-    <span id="maneuver-text">HAZIR · OTONOM 3D UÇUŞ</span>
-    <span id="map-stats-pill" class="pill-muted">OSM Yükleniyor...</span>
+    <span id="maneuver-text">READY · AUTONOMOUS 3D FLIGHT</span>
+    <span id="map-stats-pill" class="pill-muted">Loading OSM Map...</span>
   </div>
 
-  <!-- Sol Kontrol Paneli -->
+  <!-- Left Control Panel -->
   <aside id="left-panel" class="hud-panel">
     <div class="panel-header">
-      <div class="panel-title">Real-World 3D Sim</div>
-      <span id="source-badge" class="badge demo">OTONOM 3D</span>
+      <div class="panel-title">Real-World 3D UAV Sim</div>
+      <span id="source-badge" class="badge demo">DUAL RACE</span>
     </div>
 
-    <!-- Senaryo / Rota Seçimi -->
+    <!-- Mission / Route Selection -->
     <div class="section">
-      <div class="section-label">Görev Rotası (QGC .plan / .waypoints)</div>
+      <div class="section-label">Mission Route (QGC .plan / .waypoints)</div>
       <select id="mission-select"></select>
       <div class="btn-row">
-        <button id="btn-random-mission" class="accent">🎲 Rastgele 3D Senaryo</button>
+        <button id="btn-random-mission" class="accent">🎲 Random 3D Scenario</button>
+      </div>
+      <div class="section-label" style="margin-top:4px">Route Mode (Live Comparison)</div>
+      <div class="btn-row mode-switch">
+        <button id="btn-mode-race" class="mode-btn active-race">Compare (MILP vs. Naive)</button>
+      </div>
+      <div class="btn-row mode-switch">
+        <button id="btn-mode-optimal" class="mode-btn">⚡ Optimal Only</button>
+        <button id="btn-mode-naive" class="mode-btn">🐌 Non-Optimal Only</button>
       </div>
       <div id="wp-list" class="wp-list"></div>
     </div>
 
-    <!-- Gerçekçi Uçuş & Otonomi Ayarları -->
+    <!-- Autonomy & Real-World Physics Settings -->
     <div class="section">
-      <div class="section-label">Otonomi & Gerçek Dünya Fiziği</div>
+      <div class="section-label">Autonomy &amp; Real-World Physics</div>
       <div class="toggle-grid">
         <label class="toggle-row">
           <input id="chk-avoidance" type="checkbox" checked />
-          <span>3D Bina Kaçınma (LiDAR)</span>
+          <span>3D Building Avoidance (LiDAR)</span>
         </label>
         <label class="toggle-row">
           <input id="chk-lidar" type="checkbox" checked />
-          <span>LiDAR Lazer Işınları</span>
+          <span>LiDAR Scan Beams</span>
         </label>
         <label class="toggle-row">
           <input id="chk-wind" type="checkbox" checked />
-          <span>Rüzgar & Türbülans</span>
+          <span>Wind &amp; Turbulence</span>
+        </label>
+        <label class="toggle-row">
+          <input id="chk-compare-route" type="checkbox" checked />
+          <span>Show Naive Path (Red)</span>
         </label>
         <label class="toggle-row">
           <input id="chk-day" type="checkbox" />
-          <span>Gündüz Atmosferi</span>
+          <span>Daylight Atmosphere</span>
         </label>
       </div>
     </div>
 
-    <!-- MAVLink SITL Bağlantısı (Katlanabilir) -->
+    <!-- Optional MAVLink SITL Bridge -->
     <details class="section sitl-details">
-      <summary class="section-label" style="cursor:pointer; user-select:none;">MAVLink SITL Köprüsü (Opsiyonel)</summary>
+      <summary class="section-label" style="cursor:pointer; user-select:none;">MAVLink SITL Bridge (Optional)</summary>
       <div style="margin-top:8px; display:flex; flex-direction:column; gap:6px;">
         <input
           id="conn-input"
           type="text"
           value="tcp:127.0.0.1:5762"
-          placeholder="tcp:127.0.0.1:5762 veya udp:127.0.0.1:14550"
+          placeholder="tcp:127.0.0.1:5762 or udp:127.0.0.1:14550"
         />
         <div class="btn-row">
-          <button id="btn-connect" class="primary">SITL Bağlan</button>
-          <button id="btn-disconnect" class="danger" disabled>Kes</button>
+          <button id="btn-connect" class="primary">Connect SITL</button>
+          <button id="btn-disconnect" class="danger" disabled>Disconnect</button>
         </div>
         <div class="btn-row">
-          <button id="btn-upload" class="success" disabled>Rotayı SITL'e Yükle</button>
+          <button id="btn-upload" class="success" disabled>Upload Route to SITL</button>
         </div>
         <div class="btn-row">
           <button id="btn-auto" disabled>AUTO</button>
@@ -90,114 +102,130 @@
     </details>
 
     <div id="status-box" class="status-box">
-      İEÜ gerçek OSM 3D binaları üzerinde otonom uçuşa hazır. Oynat'a bas!
+      Ready for autonomous 3D flight over real IEU campus OSM buildings. Press Play!
     </div>
 
-    <!-- Lejant -->
+    <!-- Legend -->
     <div class="section">
-      <div class="section-label">Sahne İşaretçileri (İEÜ Kampüsü)</div>
+      <div class="section-label">Scene Markers (IEU Campus)</div>
       <div class="legend">
         <div class="legend-item"><span class="dot" style="background:#3b82f6"></span> Depot</div>
-        <div class="legend-item"><span class="dot" style="background:#38bdf8"></span> Hedef (T)</div>
-        <div class="legend-item"><span class="dot" style="background:#22c55e"></span> Şarj (CS)</div>
-        <div class="legend-item"><span class="dot" style="background:#f97316"></span> Acil İniş (SL)</div>
-        <div class="legend-item"><span class="dot" style="background:#a855f7"></span> Planlanan</div>
-        <div class="legend-item"><span class="dot" style="background:#2dd4bf"></span> Gerçek İz</div>
+        <div class="legend-item"><span class="dot" style="background:#38bdf8"></span> Target (T)</div>
+        <div class="legend-item"><span class="dot" style="background:#22c55e"></span> Charger (CS)</div>
+        <div class="legend-item"><span class="dot" style="background:#f97316"></span> Safe Land (SL)</div>
+        <div class="legend-item"><span class="dot" style="background:#a855f7"></span> Optimal MILP</div>
+        <div class="legend-item"><span class="dot" style="background:#f43f5e"></span> Naive Route</div>
+        <div class="legend-item"><span class="dot" style="background:#2dd4bf"></span> Optimal Trail</div>
+        <div class="legend-item"><span class="dot" style="background:#fb7185"></span> Naive Trail</div>
       </div>
     </div>
   </aside>
 
-  <!-- Sağ Telemetri HUD -->
+  <!-- Right Telemetry HUD -->
   <aside id="right-panel" class="hud-panel">
     <div class="panel-header">
-      <div class="panel-title">Canlı Telemetri</div>
+      <div class="panel-title">Live Telemetry</div>
       <span id="arm-badge" class="badge">DISARMED</span>
     </div>
 
     <div class="telemetry-grid">
       <div class="metric">
-        <div class="metric-label">Uçuş Modu</div>
+        <div class="metric-label">Flight Mode</div>
         <div id="m-mode" class="metric-val" style="font-size:14px">STANDBY</div>
       </div>
       <div class="metric">
-        <div class="metric-label">Aktif WP</div>
+        <div class="metric-label">Active WP</div>
         <div id="m-wp" class="metric-val">0 / 0</div>
       </div>
       <div class="metric">
-        <div class="metric-label">İrtifa (Rel)</div>
+        <div class="metric-label">Altitude (Rel)</div>
         <div id="m-alt" class="metric-val">0.0 m</div>
       </div>
       <div class="metric">
-        <div class="metric-label">Hız (3D)</div>
+        <div class="metric-label">Speed (3D)</div>
         <div id="m-spd" class="metric-val">0.0 m/s</div>
       </div>
       <div class="metric">
-        <div class="metric-label">Batarya</div>
+        <div class="metric-label">Battery</div>
         <div id="m-bat" class="metric-val">100%</div>
         <div id="m-volt" class="metric-sub">16.8 V</div>
       </div>
       <div class="metric">
-        <div class="metric-label">Yön & Eğim</div>
+        <div class="metric-label">Heading &amp; Tilt</div>
         <div id="m-yaw" class="metric-val">0°</div>
         <div id="m-att" class="metric-sub">R:0° P:0°</div>
       </div>
     </div>
 
-    <!-- Engel Algılama & Kaçınma Metrikleri -->
+    <!-- LiDAR Obstacle Detection & Avoidance -->
     <div class="metric obstacle-card">
-      <div class="metric-label">LiDAR Engel Algılama & Kaçınma</div>
+      <div class="metric-label">LiDAR Obstacle Avoidance</div>
       <div class="obs-row">
-        <span>En Yakın Bina:</span>
-        <strong id="m-obs-dist">Açık</strong>
+        <span>Nearest Building:</span>
+        <strong id="m-obs-dist">Clear</strong>
       </div>
       <div class="obs-row">
-        <span>Kaçınılan Bina:</span>
+        <span>Buildings Avoided:</span>
         <strong id="m-obs-avoided" style="color:#38bdf8">0</strong>
       </div>
       <div class="obs-row">
-        <span>Çarpışma:</span>
+        <span>Collisions:</span>
         <strong id="m-obs-coll" style="color:#22c55e">0</strong>
       </div>
     </div>
 
-    <!-- Enerji Karşılaştırması -->
-    <div class="metric">
-      <div class="metric-label">3D Enerji (Plan vs. Gerçek)</div>
-      <div class="obs-row">
-        <span>Planlanan MILP:</span>
-        <strong id="m-e-plan">0.0 br</strong>
+    <!-- Live Race / Optimization Comparison -->
+    <div class="metric race-card">
+      <div class="metric-label">Live Comparison (⚡ MILP vs. 🐌 Non-Optimal)</div>
+      <div class="race-grid">
+        <div class="race-col opt">
+          <div class="race-head">⚡ OPTIMAL</div>
+          <div id="r-opt-bat" class="race-val">100%</div>
+          <div id="r-opt-eng" class="race-sub">0.0 u</div>
+          <div id="r-opt-stat" class="race-stat">READY</div>
+        </div>
+        <div class="race-col naive">
+          <div class="race-head">🐌 NAIVE</div>
+          <div id="r-naive-bat" class="race-val">100%</div>
+          <div id="r-naive-eng" class="race-sub">0.0 u</div>
+          <div id="r-naive-stat" class="race-stat">READY</div>
+        </div>
+      </div>
+      <div class="obs-row" style="margin-top:6px; padding-top:5px; border-top:1px solid rgba(148,163,184,0.16)">
+        <span>MILP Savings:</span>
+        <strong id="m-e-save" style="color:#4ade80">0%</strong>
       </div>
       <div class="obs-row">
-        <span>Harcanan (Manevralı):</span>
-        <strong id="m-e-real" style="color:#2dd4bf">0.0 br</strong>
+        <span>MILP / Naive Plan:</span>
+        <strong id="m-e-plan">0.0 / 0.0 u</strong>
       </div>
     </div>
 
     <div class="metric">
-      <div class="metric-label">Konum (Yerel ENU / GPS)</div>
+      <div class="metric-label">Position (Local ENU / GPS)</div>
       <div id="m-xyz" class="metric-sub" style="color:#e2e8f0; margin-top:4px">X: 0.0m  Y: 0.0m  Z: 0.0m</div>
       <div id="m-gps" class="metric-sub">38.388700, 27.044900</div>
     </div>
   </aside>
 
-  <!-- Alt Oynatma & Kamera Çubuğu -->
+  <!-- Bottom Playback & Camera Bar -->
   <div id="bottom-bar" class="hud-panel">
-    <button id="btn-play" class="primary">▶ Oynat</button>
-    <button id="btn-reset">↺ Sıfırla</button>
-    <select id="speed-select" class="speed-select" title="Simülasyon Hızı">
+    <button id="btn-play" class="primary">▶ Play</button>
+    <button id="btn-reset">↺ Reset</button>
+    <select id="speed-select" class="speed-select" title="Simulation Speed">
       <option value="1" selected>1x</option>
       <option value="2">2x</option>
       <option value="4">4x</option>
       <option value="8">8x</option>
     </select>
-    <button id="btn-clear-trail">İzi Temizle</button>
+    <button id="btn-clear-trail">Clear Trails</button>
     <span class="bar-divider"></span>
-    <button id="cam-orbit" class="active-cam">Serbest</button>
-    <button id="cam-follow">Takip</button>
+    <button id="cam-orbit" class="active-cam">Orbit</button>
+    <button id="cam-follow">Follow</button>
     <button id="cam-fpv">FPV</button>
-    <button id="cam-top">Üstten</button>
+    <button id="cam-top">Top</button>
   </div>
 
-  <script type="module" src="/static/app.js?v=5"></script>
+  <script type="module" src="/static/app.js?v=10"></script>
 </body>
 </html>

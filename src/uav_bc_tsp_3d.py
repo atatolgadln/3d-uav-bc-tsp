@@ -55,6 +55,7 @@ def solve_3d_uav_routing(
     p_emerg: float = 100_000.0,
     p_miss: float = 10_000.0,
     p_charge: float = 5.0,
+    time_limit: Optional[float] = None,
 ) -> Dict:
     """
     3D Batarya Kısıtlı İHA Rota Optimizasyonu (MILP).
@@ -235,7 +236,7 @@ def solve_3d_uav_routing(
     # -------------------------------------------------------------------------
     # Çözüm (CBC Solver)
     # -------------------------------------------------------------------------
-    solver = pulp.PULP_CBC_CMD(msg=False)
+    solver = pulp.PULP_CBC_CMD(msg=False, timeLimit=time_limit)
     status = prob.solve(solver)
     status_str = pulp.LpStatus[status]
 

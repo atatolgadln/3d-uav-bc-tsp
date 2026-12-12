@@ -1,7 +1,8 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
-import { RealWorldFlightEngine } from "/static/flight_engine.js?v=5";
+import { RealWorldFlightEngine } from "/static/flight_engine.js?v=10";
+import { LivingWorldProps } from "/static/world_props.js?v=10";
 
 // =============================================================================
 // 1. Yardımcı Dönüşümler: ENU (x=Doğu, y=Kuzey, z=İrtifa) -> Three.js (Y-Up)
@@ -122,10 +123,10 @@ function makeLabelSprite(text, bgColor = "rgba(15, 23, 42, 0.85)", borderColor =
 }
 
 const compassPoints = [
-  { text: "KUZEY (N)", pos: enuToThree(250, 680, 6) },
-  { text: "GÜNEY (S)", pos: enuToThree(250, -160, 6) },
-  { text: "DOĞU (E)", pos: enuToThree(710, 250, 6) },
-  { text: "BATI (W)", pos: enuToThree(-210, 250, 6) },
+  { text: "NORTH (N)", pos: enuToThree(250, 680, 6) },
+  { text: "SOUTH (S)", pos: enuToThree(250, -160, 6) },
+  { text: "EAST (E)", pos: enuToThree(710, 250, 6) },
+  { text: "WEST (W)", pos: enuToThree(-210, 250, 6) },
 ];
 compassPoints.forEach((c) => {
   const sp = makeLabelSprite(c.text, "rgba(15,23,42,0.7)", "#475569");
@@ -139,6 +140,16 @@ compassPoints.forEach((c) => {
 // =============================================================================
 const cityGroup = new THREE.Group();
 scene.add(cityGroup);
+
+const worldProps = new LivingWorldProps(scene);
+
+// Kamera-Drone arasındaki binaları anlık şeffaflaştıran (X-Ray) shader uniform'ları
+const xrayUniforms = {
+  uCamPos: { value: new THREE.Vector3() },
+  uDronePos: { value: new THREE.Vector3() },
+  uDronePos2: { value: new THREE.Vector3() },
+  uDualXray: { value: 0.0 },
+};
 
 const highlightGroup = new THREE.Group();
 scene.add(highlightGroup);
@@ -231,6 +242,53 @@ function buildCampusGeometry(mapData) {
         roughness: 0.78,
         metalness: 0.16,
       });
+      // Kamera ile drone arasına giren binaları anlık X-Ray şeffaf yap (sıfır alpha-sorting hatası!)
+      mat.onBeforeCompile = (shader) => {
+        shader.uniforms.uCamPos = xrayUniforms.uCamPos;
+        shader.uniforms.uDronePos = xrayUniforms.uDronePos;
+        shader.uniforms.uDronePos2 = xrayUniforms.uDronePos2;
+        shader.uniforms.uDualXray = xrayUniforms.uDualXray;
+        shader.vertexShader = shader.vertexShader
+          .replace(
+            "#include <common>",
+            "#include <common>\nvarying vec3 vXrayWorldPos;"
+          )
+          .replace(
+            "#include <worldpos_vertex>",
+            "#include <worldpos_vertex>\nvXrayWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;"
+          );
+        shader.fragmentShader = shader.fragmentShader
+          .replace(
+            "#include <common>",
+            `#include <common>
+            uniform vec3 uCamPos;
+            uniform vec3 uDronePos;
+            uniform vec3 uDronePos2;
+            uniform float uDualXray;
+            varying vec3 vXrayWorldPos;
+            bool hitsCorridor(vec3 p, vec3 a, vec3 b, float radius) {
+              vec3 ab = b - a;
+              float lenSq = max(dot(ab, ab), 0.001);
+              float t = dot(p - a, ab) / lenSq;
+              if (t <= 0.02 || t >= 0.96) return false;
+              vec3 closest = a + t * ab;
+              return length(p - closest) < radius;
+            }`
+          )
+          .replace(
+            "#include <dithering_fragment>",
+            `float distToCam = length(vXrayWorldPos - uCamPos);
+            bool block1 = hitsCorridor(vXrayWorldPos, uCamPos, uDronePos, 17.5);
+            bool block2 = uDualXray > 0.5 && hitsCorridor(vXrayWorldPos, uCamPos, uDronePos2, 17.5);
+            if (block1 || block2 || distToCam < 11.0) {
+              vec2 cell = mod(floor(gl_FragCoord.xy), 4.0);
+              float keep = step(3.5, cell.x + cell.y * 0.25);
+              if (keep < 0.5) discard;
+              gl_FragColor.rgb = mix(gl_FragColor.rgb, vec3(0.22, 0.74, 0.97), 0.28);
+            }
+            #include <dithering_fragment>`
+          );
+      };
       const cityMesh = new THREE.Mesh(merged, mat);
       cityMesh.castShadow = true;
       cityMesh.receiveShadow = true;
@@ -274,9 +332,9 @@ function buildCampusGeometry(mapData) {
     const mergedRoads = mergeGeometries(roadGeos, false);
     roadGeos.forEach((g) => g.dispose());
     const roadMat = new THREE.MeshStandardMaterial({
-      color: 0x172133,
-      roughness: 0.95,
-      metalness: 0.05,
+      color: 0x1f2b3d,
+      roughness: 0.92,
+      metalness: 0.06,
     });
     const roadMesh = new THREE.Mesh(mergedRoads, roadMat);
     roadMesh.receiveShadow = true;
@@ -320,89 +378,105 @@ function updateBuildingHighlights(activeIds) {
 }
 
 // =============================================================================
-// 5. 3D Quadcopter Drone Modeli & Canlı LiDAR Lazer Işınları
+// 5. 3D Quadcopter Drone Fabrikası (Optimal + Naive İkili Yarış) & LiDAR
 // =============================================================================
-const droneGroup = new THREE.Group();
-const droneBodyGroup = new THREE.Group();
-droneGroup.add(droneBodyGroup);
-
 const bodyMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.65, roughness: 0.28 });
 const armMat = new THREE.MeshStandardMaterial({ color: 0x475569, metalness: 0.5, roughness: 0.4 });
-const accentMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0284c7, emissiveIntensity: 0.65 });
-
-const core = new THREE.Mesh(new THREE.BoxGeometry(3.4, 1.2, 4.4), bodyMat);
-core.castShadow = true;
-droneBodyGroup.add(core);
-
-const dome = new THREE.Mesh(new THREE.CylinderGeometry(1.1, 1.5, 0.8, 16), accentMat);
-dome.position.y = 0.9;
-droneBodyGroup.add(dome);
-
-const frontLed = new THREE.Mesh(new THREE.SphereGeometry(0.45, 12, 12), new THREE.MeshBasicMaterial({ color: 0x22c55e }));
-frontLed.position.set(0, 0.2, -2.5);
-droneBodyGroup.add(frontLed);
-
-const rearLed = new THREE.Mesh(new THREE.SphereGeometry(0.45, 12, 12), new THREE.MeshBasicMaterial({ color: 0xef4444 }));
-rearLed.position.set(0, 0.2, 2.5);
-droneBodyGroup.add(rearLed);
-
-const rotors = [];
 const armAngles = [Math.PI / 4, (3 * Math.PI) / 4, (5 * Math.PI) / 4, (7 * Math.PI) / 4];
-armAngles.forEach((angle, idx) => {
-  const arm = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.4, 7.6), armMat);
-  arm.rotation.y = angle;
-  arm.castShadow = true;
-  droneBodyGroup.add(arm);
 
-  const rx = Math.sin(angle) * 3.6;
-  const rz = Math.cos(angle) * 3.6;
+function createDroneRig(accentHex, borderHex, tagText) {
+  const group = new THREE.Group();
+  const bodyGroup = new THREE.Group();
+  group.add(bodyGroup);
 
-  const motor = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.55, 0.75, 12), bodyMat);
-  motor.position.set(rx, 0.38, rz);
-  droneBodyGroup.add(motor);
+  const accMat = new THREE.MeshStandardMaterial({
+    color: accentHex,
+    emissive: accentHex,
+    emissiveIntensity: 0.55,
+  });
 
-  const rotorGroup = new THREE.Group();
-  rotorGroup.position.set(rx, 0.8, rz);
+  const core = new THREE.Mesh(new THREE.BoxGeometry(3.4, 1.2, 4.4), bodyMat);
+  core.castShadow = true;
+  bodyGroup.add(core);
 
-  const blade = new THREE.Mesh(
-    new THREE.BoxGeometry(3.8, 0.1, 0.34),
-    new THREE.MeshBasicMaterial({ color: idx < 2 ? 0x38bdf8 : 0xe2e8f0 })
+  const dome = new THREE.Mesh(new THREE.CylinderGeometry(1.1, 1.5, 0.8, 16), accMat);
+  dome.position.y = 0.9;
+  bodyGroup.add(dome);
+
+  const frontLed = new THREE.Mesh(new THREE.SphereGeometry(0.45, 12, 12), new THREE.MeshBasicMaterial({ color: accentHex }));
+  frontLed.position.set(0, 0.2, -2.5);
+  bodyGroup.add(frontLed);
+
+  const rearLed = new THREE.Mesh(new THREE.SphereGeometry(0.45, 12, 12), new THREE.MeshBasicMaterial({ color: 0xef4444 }));
+  rearLed.position.set(0, 0.2, 2.5);
+  bodyGroup.add(rearLed);
+
+  const rigRotors = [];
+  armAngles.forEach((angle, idx) => {
+    const arm = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.4, 7.6), armMat);
+    arm.rotation.y = angle;
+    arm.castShadow = true;
+    bodyGroup.add(arm);
+
+    const rx = Math.sin(angle) * 3.6;
+    const rz = Math.cos(angle) * 3.6;
+
+    const motor = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.55, 0.75, 12), bodyMat);
+    motor.position.set(rx, 0.38, rz);
+    bodyGroup.add(motor);
+
+    const rotorGroup = new THREE.Group();
+    rotorGroup.position.set(rx, 0.8, rz);
+
+    const blade = new THREE.Mesh(
+      new THREE.BoxGeometry(3.8, 0.1, 0.34),
+      new THREE.MeshBasicMaterial({ color: idx < 2 ? accentHex : 0xe2e8f0 })
+    );
+    rotorGroup.add(blade);
+
+    const disc = new THREE.Mesh(
+      new THREE.RingGeometry(1.3, 1.95, 24),
+      new THREE.MeshBasicMaterial({
+        color: idx < 2 ? accentHex : 0x94a3b8,
+        transparent: true,
+        opacity: 0.3,
+        side: THREE.DoubleSide,
+      })
+    );
+    disc.rotation.x = -Math.PI / 2;
+    rotorGroup.add(disc);
+
+    bodyGroup.add(rotorGroup);
+    rigRotors.push(rotorGroup);
+  });
+
+  // Drone üstü mini etiket (OPTIMAL / NAIVE)
+  const tag = makeLabelSprite(tagText, "rgba(15,23,42,0.88)", borderHex);
+  tag.position.set(0, 7.5, 0);
+  tag.scale.set(22, 5.5, 1);
+  group.add(tag);
+
+  const altGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
+  const altL = new THREE.Line(
+    altGeo,
+    new THREE.LineDashedMaterial({ color: accentHex, dashSize: 3, gapSize: 2, transparent: true, opacity: 0.5 })
   );
-  rotorGroup.add(blade);
+  scene.add(altL);
 
-  const disc = new THREE.Mesh(
-    new THREE.RingGeometry(1.3, 1.95, 24),
-    new THREE.MeshBasicMaterial({
-      color: idx < 2 ? 0x38bdf8 : 0x94a3b8,
-      transparent: true,
-      opacity: 0.28,
-      side: THREE.DoubleSide,
-    })
+  const gRing = new THREE.Mesh(
+    new THREE.RingGeometry(2.2, 3.2, 32),
+    new THREE.MeshBasicMaterial({ color: accentHex, transparent: true, opacity: 0.55, side: THREE.DoubleSide })
   );
-  disc.rotation.x = -Math.PI / 2;
-  rotorGroup.add(disc);
+  gRing.rotation.x = -Math.PI / 2;
+  gRing.position.y = 0.15;
+  scene.add(gRing);
 
-  droneBodyGroup.add(rotorGroup);
-  rotors.push(rotorGroup);
-});
+  scene.add(group);
+  return { group, bodyGroup, rotors: rigRotors, altGeo, altLine: altL, groundRing: gRing };
+}
 
-scene.add(droneGroup);
-
-// Yere İrtifa Lazeri & Gölge Halkası
-const altLineGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
-const altLine = new THREE.Line(
-  altLineGeo,
-  new THREE.LineDashedMaterial({ color: 0x38bdf8, dashSize: 3, gapSize: 2, transparent: true, opacity: 0.55 })
-);
-scene.add(altLine);
-
-const groundRing = new THREE.Mesh(
-  new THREE.RingGeometry(2.2, 3.2, 32),
-  new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.55, side: THREE.DoubleSide })
-);
-groundRing.rotation.x = -Math.PI / 2;
-groundRing.position.y = 0.15;
-scene.add(groundRing);
+const optRig = createDroneRig(0x2dd4bf, "#2dd4bf", "⚡ OPTIMAL");
+const naiveRig = createDroneRig(0xfb7185, "#fb7185", "🐌 NAIVE");
 
 // LiDAR Lazer Işınları Havuzu (7 ışın + 7 temas noktası)
 const lidarGroup = new THREE.Group();
@@ -469,40 +543,54 @@ scene.add(markersGroup);
 const routeGroup = new THREE.Group();
 scene.add(routeGroup);
 
+const compareRouteGroup = new THREE.Group();
+scene.add(compareRouteGroup);
+
 const MAX_TRAIL_PTS = 3000;
-const trailPositions = new Float32Array(MAX_TRAIL_PTS * 3);
-const trailGeo = new THREE.BufferGeometry();
-trailGeo.setAttribute("position", new THREE.BufferAttribute(trailPositions, 3));
-trailGeo.setDrawRange(0, 0);
-const trailLine = new THREE.Line(
-  trailGeo,
-  new THREE.LineBasicMaterial({ color: 0x2dd4bf, linewidth: 2 })
-);
-scene.add(trailLine);
-let trailCount = 0;
+function createTrailBuffer(colorHex) {
+  const positions = new Float32Array(MAX_TRAIL_PTS * 3);
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  geo.setDrawRange(0, 0);
+  const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: colorHex, linewidth: 2 }));
+  scene.add(line);
+  return { positions, geo, line, count: 0 };
+}
+
+const optTrail = createTrailBuffer(0x2dd4bf);
+const naiveTrail = createTrailBuffer(0xfb7185);
+
+function clearTrailBuffer(tb) {
+  tb.count = 0;
+  tb.geo.setDrawRange(0, 0);
+}
 
 function clearTrail() {
-  trailCount = 0;
-  trailGeo.setDrawRange(0, 0);
+  clearTrailBuffer(optTrail);
+  clearTrailBuffer(naiveTrail);
+}
+
+function appendTrailTo(tb, vec3) {
+  if (tb.count > 0) {
+    const lx = tb.positions[(tb.count - 1) * 3];
+    const ly = tb.positions[(tb.count - 1) * 3 + 1];
+    const lz = tb.positions[(tb.count - 1) * 3 + 2];
+    if (Math.hypot(vec3.x - lx, vec3.y - ly, vec3.z - lz) < 1.2) return;
+  }
+  if (tb.count >= MAX_TRAIL_PTS) {
+    tb.positions.copyWithin(0, 3);
+    tb.count = MAX_TRAIL_PTS - 1;
+  }
+  tb.positions[tb.count * 3] = vec3.x;
+  tb.positions[tb.count * 3 + 1] = vec3.y;
+  tb.positions[tb.count * 3 + 2] = vec3.z;
+  tb.count++;
+  tb.geo.attributes.position.needsUpdate = true;
+  tb.geo.setDrawRange(0, tb.count);
 }
 
 function appendTrail(vec3) {
-  if (trailCount > 0) {
-    const lx = trailPositions[(trailCount - 1) * 3];
-    const ly = trailPositions[(trailCount - 1) * 3 + 1];
-    const lz = trailPositions[(trailCount - 1) * 3 + 2];
-    if (Math.hypot(vec3.x - lx, vec3.y - ly, vec3.z - lz) < 1.2) return;
-  }
-  if (trailCount >= MAX_TRAIL_PTS) {
-    trailPositions.copyWithin(0, 3);
-    trailCount = MAX_TRAIL_PTS - 1;
-  }
-  trailPositions[trailCount * 3] = vec3.x;
-  trailPositions[trailCount * 3 + 1] = vec3.y;
-  trailPositions[trailCount * 3 + 2] = vec3.z;
-  trailCount++;
-  trailGeo.attributes.position.needsUpdate = true;
-  trailGeo.setDrawRange(0, trailCount);
+  appendTrailTo(optTrail, vec3);
 }
 
 const NODE_COLORS = {
@@ -571,15 +659,20 @@ function renderKnownNodes(knownNodes) {
   });
 }
 
-function renderMissionRoute(waypoints) {
+function renderMissionRoute(waypoints, naiveWaypoints, activeMode, showCompare) {
   routeGroup.clear();
+  compareRouteGroup.clear();
   if (!waypoints || waypoints.length < 2) return;
+
+  const isNaive = activeMode === "naive";
+  const mainColor = isNaive ? 0xf43f5e : 0xa855f7;
+  const dotColor = isNaive ? 0xfb7185 : 0xc084fc;
 
   const pts = waypoints.map((wp) => enuToThree(wp.x, wp.y, wp.z));
   const lineGeo = new THREE.BufferGeometry().setFromPoints(pts);
   const line = new THREE.Line(
     lineGeo,
-    new THREE.LineDashedMaterial({ color: 0xa855f7, dashSize: 6, gapSize: 4, transparent: true, opacity: 0.62 })
+    new THREE.LineDashedMaterial({ color: mainColor, dashSize: 6, gapSize: 4, transparent: true, opacity: 0.78 })
   );
   line.computeLineDistances();
   routeGroup.add(line);
@@ -587,37 +680,82 @@ function renderMissionRoute(waypoints) {
   waypoints.forEach((wp) => {
     const dot = new THREE.Mesh(
       new THREE.SphereGeometry(2.0, 12, 12),
-      new THREE.MeshBasicMaterial({ color: 0xc084fc })
+      new THREE.MeshBasicMaterial({ color: dotColor })
     );
     dot.position.copy(enuToThree(wp.x, wp.y, wp.z));
     routeGroup.add(dot);
   });
+
+  // Karşılaştırma rotası (diğer modun kesikli izi)
+  if (showCompare && naiveWaypoints && naiveWaypoints.length >= 2) {
+    const cmpColor = isNaive ? 0xa855f7 : 0xf43f5e;
+    const cPts = naiveWaypoints.map((wp) => enuToThree(wp.x, wp.y, wp.z));
+    const cGeo = new THREE.BufferGeometry().setFromPoints(cPts);
+    const cLine = new THREE.Line(
+      cGeo,
+      new THREE.LineDashedMaterial({ color: cmpColor, dashSize: 4, gapSize: 5, transparent: true, opacity: 0.42 })
+    );
+    cLine.computeLineDistances();
+    compareRouteGroup.add(cLine);
+  }
 }
 
 // =============================================================================
 // 7. Simülasyon Durumu & Uçuş Motoru
 // =============================================================================
 const flightEngine = new RealWorldFlightEngine();
+const naiveEngine = new RealWorldFlightEngine();
 
 let currentMission = null;
+let routeMode = "race"; // "race" | "optimal" | "naive"
+let showCompareRoute = true;
 let liveConnected = false;
 let cameraMode = "orbit";
 let playing = false;
 let speedMult = 1;
 
-const droneState = {
-  x: 0, y: 0, z: 0,
-  lat: 38.3887, lon: 27.0449, alt: 0,
-  roll: 0, pitch: 0, yaw: 0,
-  speed: 0, battery: 100, voltage: 16.8,
-  energyMax: 65, energyLeft: 65,
-  charging: false, chargingStation: "",
-  armed: false, mode: "STANDBY", currentWp: 0,
-};
+function makeBlankDroneState() {
+  return {
+    x: 0, y: 0, z: 0,
+    lat: 38.3887, lon: 27.0449, alt: 0,
+    roll: 0, pitch: 0, yaw: 0,
+    speed: 0, battery: 100, voltage: 16.8,
+    energyMax: 65, energyLeft: 65,
+    charging: false, chargingStation: "",
+    armed: false, mode: "STANDBY", currentWp: 0,
+  };
+}
+
+const droneState = makeBlankDroneState();
+const naiveState = makeBlankDroneState();
+
+function getOptimalMissionView() {
+  return currentMission;
+}
+
+function getNaiveMissionView() {
+  if (!currentMission) return null;
+  const wps =
+    currentMission.naive_waypoints && currentMission.naive_waypoints.length >= 2
+      ? currentMission.naive_waypoints
+      : currentMission.waypoints;
+  return { ...currentMission, waypoints: wps };
+}
+
+function getActiveMissionView() {
+  return routeMode === "naive" ? getNaiveMissionView() : getOptimalMissionView();
+}
+
+function setRigVisible(rig, vis) {
+  rig.group.visible = vis;
+  rig.altLine.visible = vis;
+  rig.groundRing.visible = vis;
+}
 
 function resetSim() {
   playing = false;
-  flightEngine.reset(droneState, currentMission);
+  flightEngine.reset(droneState, getOptimalMissionView());
+  naiveEngine.reset(naiveState, getNaiveMissionView());
   clearTrail();
   updateBuildingHighlights(new Set());
   updateLidarVisuals(0, 0, 0, [], false);
@@ -630,10 +768,14 @@ function resetSim() {
 // =============================================================================
 const missionSelect = document.getElementById("mission-select");
 const btnRandomMission = document.getElementById("btn-random-mission");
+const btnModeRace = document.getElementById("btn-mode-race");
+const btnModeOptimal = document.getElementById("btn-mode-optimal");
+const btnModeNaive = document.getElementById("btn-mode-naive");
 const wpListEl = document.getElementById("wp-list");
 const chkAvoidance = document.getElementById("chk-avoidance");
 const chkLidar = document.getElementById("chk-lidar");
 const chkWind = document.getElementById("chk-wind");
+const chkCompareRoute = document.getElementById("chk-compare-route");
 const chkDay = document.getElementById("chk-day");
 const connInput = document.getElementById("conn-input");
 const btnConnect = document.getElementById("btn-connect");
@@ -658,14 +800,15 @@ function setStatus(msg) {
 }
 
 function updatePlayButton() {
-  btnPlay.textContent = playing ? "⏸ Duraklat" : "▶ Oynat";
+  btnPlay.textContent = playing ? "⏸ Pause" : "▶ Play";
   btnPlay.disabled = liveConnected;
 }
 
 function renderWpList() {
   wpListEl.innerHTML = "";
-  if (!currentMission) return;
-  currentMission.waypoints.forEach((wp) => {
+  const active = getActiveMissionView();
+  if (!active) return;
+  active.waypoints.forEach((wp) => {
     const row = document.createElement("div");
     row.className = "wp-row" + (wp.seq === droneState.currentWp ? " current" : "");
     row.dataset.seq = wp.seq;
@@ -673,6 +816,30 @@ function renderWpList() {
     row.innerHTML = `<span>#${wp.seq} ${title}</span><span>${wp.alt.toFixed(0)}m${wp.hold_sec > 0 ? ` · ${wp.hold_sec}s` : ""}</span>`;
     wpListEl.appendChild(row);
   });
+}
+
+function applyRouteModeUI() {
+  btnModeRace.classList.toggle("active-race", routeMode === "race");
+  btnModeOptimal.classList.toggle("active-opt", routeMode === "optimal");
+  btnModeNaive.classList.toggle("active-naive", routeMode === "naive");
+  if (!liveConnected) {
+    sourceBadge.textContent =
+      routeMode === "race" ? "DUAL RACE" : routeMode === "naive" ? "NAIVE ROUTE" : "OPTIMAL MILP";
+    sourceBadge.className = "badge " + (routeMode === "naive" ? "armed" : "demo");
+  }
+  const showOpt = liveConnected || routeMode === "race" || routeMode === "optimal";
+  const showNaive = !liveConnected && (routeMode === "race" || routeMode === "naive");
+  setRigVisible(optRig, showOpt);
+  setRigVisible(naiveRig, showNaive);
+  optTrail.line.visible = showOpt;
+  naiveTrail.line.visible = showNaive;
+
+  if (!currentMission) return;
+  const primary = routeMode === "naive" ? currentMission.naive_waypoints : currentMission.waypoints;
+  const secondary = routeMode === "naive" ? currentMission.waypoints : currentMission.naive_waypoints;
+  renderMissionRoute(primary, secondary, routeMode === "naive" ? "naive" : "optimal", routeMode === "race" || showCompareRoute);
+  if (!liveConnected) resetSim();
+  renderWpList();
 }
 
 function highlightActiveWp(seq) {
@@ -687,10 +854,12 @@ async function loadCampusMap() {
     const data = await res.json();
     buildCampusGeometry(data);
     flightEngine.setBuildings(data.buildings || []);
-    mapStatsPill.textContent = `${data.building_count} Gerçek OSM Bina · ${data.road_count} Yol`;
+    naiveEngine.setBuildings(data.buildings || []);
+    worldProps.build(data, flightEngine.index);
+    mapStatsPill.textContent = `${data.building_count} Buildings · ${data.road_count} Roads · Living City`;
   } catch (err) {
-    mapStatsPill.textContent = "OSM Harita Yüklenemedi";
-    setStatus("OSM harita yükleme hatası: " + err.message);
+    mapStatsPill.textContent = "OSM Map Failed";
+    setStatus("OSM map loading error: " + err.message);
   }
 }
 
@@ -719,20 +888,49 @@ async function loadMission(filename) {
   if (!res.ok) return;
   currentMission = await res.json();
   renderKnownNodes(currentMission.known_nodes);
-  renderMissionRoute(currentMission.waypoints);
   fetch(`/api/energy/reset?filename=${encodeURIComponent(filename)}`, { method: "POST" }).catch(() => {});
-  if (!liveConnected) resetSim();
-  renderWpList();
-  setStatus(`Görev yüklendi: ${filename} (${currentMission.waypoints.length} nokta)`);
+  applyRouteModeUI();
+  const cmp = currentMission.comparison;
+  const cmpText = cmp && cmp.savings_pct > 0 ? ` · MILP Savings: -${cmp.savings_pct}%` : "";
+  setStatus(`Mission loaded: ${filename}${cmpText}`);
 }
+
+btnModeRace.addEventListener("click", () => {
+  routeMode = "race";
+  applyRouteModeUI();
+  setStatus("⚔️ Dual Race active — Optimal (Teal) and Unoptimized Naive (Red) UAVs flying simultaneously!");
+});
+
+btnModeOptimal.addEventListener("click", () => {
+  routeMode = "optimal";
+  applyRouteModeUI();
+  setStatus("⚡ Optimal (MILP) route only.");
+});
+
+btnModeNaive.addEventListener("click", () => {
+  routeMode = "naive";
+  applyRouteModeUI();
+  const cmp = currentMission?.comparison;
+  setStatus(
+    `🐌 Unoptimized (FIFO Naive) route only (${cmp ? cmp.naive_energy.toFixed(1) + " u" : ""}).`
+  );
+});
+
+chkCompareRoute.addEventListener("change", () => {
+  showCompareRoute = chkCompareRoute.checked;
+  if (!currentMission) return;
+  const primary = routeMode === "naive" ? currentMission.naive_waypoints : currentMission.waypoints;
+  const secondary = routeMode === "naive" ? currentMission.waypoints : currentMission.naive_waypoints;
+  renderMissionRoute(primary, secondary, routeMode, showCompareRoute);
+});
 
 missionSelect.addEventListener("change", () => loadMission(missionSelect.value));
 
 btnRandomMission.addEventListener("click", async () => {
   const prevText = btnRandomMission.textContent;
   btnRandomMission.disabled = true;
-  btnRandomMission.textContent = "⏳ Yeni Rota Çözülüyor...";
-  setStatus("3D BC-TSP MILP çözücüsü ile yeni rastgele hedefler & batarya hesaplanıyor...");
+  btnRandomMission.textContent = "⏳ Solving MILP...";
+  setStatus("Solving new random 3D BC-TSP scenario with PuLP/CBC...");
   try {
     const res = await fetch("/api/missions/random", {
       method: "POST",
@@ -740,12 +938,10 @@ btnRandomMission.addEventListener("click", async () => {
       body: JSON.stringify({}),
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "Rastgele görev üretilemedi.");
+    if (!res.ok) throw new Error(data.detail || "Failed to generate random mission.");
     currentMission = data;
     renderKnownNodes(currentMission.known_nodes);
-    renderMissionRoute(currentMission.waypoints);
-    resetSim();
-    renderWpList();
+    applyRouteModeUI();
     // Listeyi güncelle ama mevcut rastgele görevi seçili tut
     const listRes = await fetch("/api/missions");
     const listData = await listRes.json();
@@ -758,11 +954,11 @@ btnRandomMission.addEventListener("click", async () => {
     });
     missionSelect.value = "random_scenario.plan";
     const meta = data.random_meta;
-    setStatus(`Yeni rastgele senaryo! Seed #${meta.seed} · Batarya: %${meta.b_init_pct} (Max ${meta.b_max}) · Rota: ${meta.route.join(" → ")}`);
+    setStatus(`New random scenario! Seed #${meta.seed} · Init Battery: ${meta.b_init_pct}% (Max ${meta.b_max}) · Route: ${meta.route.join(" → ")}`);
     playing = true;
     updatePlayButton();
   } catch (err) {
-    setStatus("Hata: " + err.message);
+    setStatus("Error: " + err.message);
   } finally {
     btnRandomMission.textContent = prevText;
     btnRandomMission.disabled = false;
@@ -771,20 +967,29 @@ btnRandomMission.addEventListener("click", async () => {
 
 chkAvoidance.addEventListener("change", () => {
   flightEngine.avoidanceEnabled = chkAvoidance.checked;
-  setStatus(chkAvoidance.checked ? "3D LiDAR Bina Kaçınma AKTİF." : "Uyarı: Bina kaçınma kapalı (çarpışma karşılaştırma modu).");
+  naiveEngine.avoidanceEnabled = chkAvoidance.checked;
+  setStatus(chkAvoidance.checked ? "3D LiDAR Building Avoidance ENABLED." : "Warning: Obstacle avoidance disabled (collision test mode).");
 });
 chkLidar.addEventListener("change", () => {
   flightEngine.showLidar = chkLidar.checked;
+  naiveEngine.showLidar = chkLidar.checked;
 });
 chkWind.addEventListener("change", () => {
   flightEngine.windEnabled = chkWind.checked;
+  naiveEngine.windEnabled = chkWind.checked;
 });
 chkDay.addEventListener("change", () => {
   applyTheme(chkDay.checked);
 });
 
 btnPlay.addEventListener("click", () => {
-  if (flightEngine.finished) resetSim();
+  const allDone =
+    routeMode === "race"
+      ? flightEngine.finished && naiveEngine.finished
+      : routeMode === "naive"
+      ? naiveEngine.finished
+      : flightEngine.finished;
+  if (allDone) resetSim();
   playing = !playing;
   updatePlayButton();
 });
@@ -947,54 +1152,63 @@ const mObsDist = document.getElementById("m-obs-dist");
 const mObsAvoided = document.getElementById("m-obs-avoided");
 const mObsColl = document.getElementById("m-obs-coll");
 const mEPlan = document.getElementById("m-e-plan");
-const mEReal = document.getElementById("m-e-real");
+const mESave = document.getElementById("m-e-save");
+const rOptBat = document.getElementById("r-opt-bat");
+const rOptEng = document.getElementById("r-opt-eng");
+const rOptStat = document.getElementById("r-opt-stat");
+const rNaiveBat = document.getElementById("r-naive-bat");
+const rNaiveEng = document.getElementById("r-naive-eng");
+const rNaiveStat = document.getElementById("r-naive-stat");
 
 let lastHighlightedWp = -1;
 
 const MANEUVER_LABELS = {
-  IDLE: "HAZIR · OTONOM 3D UÇUŞ",
-  READY: "HAZIR · OTONOM 3D UÇUŞ",
-  TAKEOFF: "KALKIŞ · DİKEY TIRMANIŞ",
-  CRUISE: "SEYİR · OTONOM UÇUŞ",
-  APPROACH: "YAKLAŞMA · HIZ DENGELENİYOR",
-  "CLIMB OVER": "ENGEL ALGILANDI · BİNA ÜSTÜNE TIRMANIYOR ▲",
-  "DODGE LEFT": "ENGEL ALGILANDI · SOLA MANEVRA ◄",
-  "DODGE RIGHT": "ENGEL ALGILANDI · SAĞA MANEVRA ►",
-  "CLEARING ROOF": "ÇATI ÜSTÜ GÜVENLİ GEÇİŞ",
-  "SAFETY CLIMB": "ACİL GÜVENLİK TIRMANIŞI ▲",
-  HOVERING: "HEDEF ÜZERİNDE ASILI BEKLEME",
-  CHARGING: "ŞARJ İSTASYONUNDA BATARYA DOLUYOR ⚡",
-  LANDING: "İNİŞ MANEVRASI",
-  "LOW BATT FAILSAFE": "KRİTİK BATARYA · EN YAKIN GÜVENLİ ALANA YÖNLENİYOR ⚠",
-  "EMERGENCY LANDED": "ACİL İNİŞ TAMAMLANDI · MOTORLAR KAPATILDI",
-  "BATTERY DEPLETED": "BATARYA %0 · ACİL İNİŞ YAPILDI & MOTORLAR KESİLDİ ⛔",
-  "MISSION COMPLETE": "GÖREV BAŞARIYLA TAMAMLANDI ✓",
+  IDLE: "READY · AUTONOMOUS 3D FLIGHT",
+  READY: "READY · AUTONOMOUS 3D FLIGHT",
+  TAKEOFF: "TAKEOFF · VERTICAL CLIMB",
+  CRUISE: "CRUISE · AUTONOMOUS NAVIGATION",
+  APPROACH: "APPROACH · DECELERATING TO WAYPOINT",
+  "CLIMB OVER": "OBSTACLE DETECTED · CLIMBING OVER BUILDING ▲",
+  "DODGE LEFT": "OBSTACLE DETECTED · LATERAL DODGE LEFT ◄",
+  "DODGE RIGHT": "OBSTACLE DETECTED · LATERAL DODGE RIGHT ►",
+  "CLEARING ROOF": "CLEARING ROOFTOP SAFELY",
+  "SAFETY CLIMB": "EMERGENCY SAFETY CLIMB ▲",
+  HOVERING: "HOVERING AT TARGET NODE",
+  CHARGING: "RECHARGING BATTERY AT STATION ⚡",
+  LANDING: "LANDING DESCENT",
+  "LOW BATT FAILSAFE": "LOW BATTERY FAILSAFE · DIVERTING TO SAFE PAD ⚠",
+  "EMERGENCY LANDED": "EMERGENCY LANDING COMPLETE · MOTORS DISARMED",
+  "BATTERY DEPLETED": "BATTERY 0% · EMERGENCY TOUCHDOWN & CUTOFF ⛔",
+  "MISSION COMPLETE": "MISSION COMPLETED SUCCESSFULLY ✓",
 };
 
 function updateHud() {
-  const totalWp = currentMission ? currentMission.waypoints.length - 1 : 0;
-  mMode.textContent = droneState.charging ? "CHARGING ⚡" : droneState.mode;
-  mMode.style.color = droneState.charging ? "#4ade80" : "#f8fafc";
-  mWp.textContent = `${droneState.currentWp} / ${totalWp}`;
-  mAlt.textContent = `${droneState.alt.toFixed(1)} m`;
-  mSpd.textContent = `${droneState.speed.toFixed(1)} m/s`;
-  mBat.textContent = `${droneState.battery}%`;
-  mBat.style.color = droneState.battery <= 20 ? "#f87171" : droneState.battery <= 45 ? "#fbbf24" : "#4ade80";
-  mVolt.textContent = droneState.charging
-    ? `⚡ Şarj: ${droneState.chargingStation || "CS"}`
-    : `${droneState.voltage.toFixed(1)} V`;
+  const focusState = routeMode === "naive" ? naiveState : droneState;
+  const focusEng = routeMode === "naive" ? naiveEngine : flightEngine;
+  const activeMission = getActiveMissionView();
+  const totalWp = activeMission ? activeMission.waypoints.length - 1 : 0;
+  mMode.textContent = focusState.charging ? "CHARGING ⚡" : focusState.mode;
+  mMode.style.color = focusState.charging ? "#4ade80" : "#f8fafc";
+  mWp.textContent = `${focusState.currentWp} / ${totalWp}`;
+  mAlt.textContent = `${focusState.alt.toFixed(1)} m`;
+  mSpd.textContent = `${focusState.speed.toFixed(1)} m/s`;
+  mBat.textContent = `${focusState.battery}%`;
+  mBat.style.color = focusState.battery <= 20 ? "#f87171" : focusState.battery <= 45 ? "#fbbf24" : "#4ade80";
+  mVolt.textContent = focusState.charging
+    ? `⚡ Charging: ${focusState.chargingStation || "CS"}`
+    : `${focusState.voltage.toFixed(1)} V`;
 
-  const yawDeg = ((radToDeg(droneState.yaw) % 360) + 360) % 360;
+  const yawDeg = ((radToDeg(focusState.yaw) % 360) + 360) % 360;
   mYaw.textContent = `${yawDeg.toFixed(0)}°`;
-  mAtt.textContent = `R:${radToDeg(droneState.roll).toFixed(0)}° P:${radToDeg(droneState.pitch).toFixed(0)}°`;
-  mXyz.textContent = `X: ${droneState.x.toFixed(1)}m  Y: ${droneState.y.toFixed(1)}m  Z: ${droneState.z.toFixed(1)}m`;
-  mGps.textContent = `${droneState.lat.toFixed(6)}, ${droneState.lon.toFixed(6)}`;
+  mAtt.textContent = `R:${radToDeg(focusState.roll).toFixed(0)}° P:${radToDeg(focusState.pitch).toFixed(0)}°`;
+  mXyz.textContent = `X: ${focusState.x.toFixed(1)}m  Y: ${focusState.y.toFixed(1)}m  Z: ${focusState.z.toFixed(1)}m`;
+  mGps.textContent = `${focusState.lat.toFixed(6)}, ${focusState.lon.toFixed(6)}`;
 
-  armBadge.textContent = droneState.armed ? "ARMED" : "DISARMED";
-  armBadge.className = "badge " + (droneState.armed ? "armed" : "");
+  armBadge.textContent = focusState.armed ? "ARMED" : "DISARMED";
+  armBadge.className = "badge " + (focusState.armed ? "armed" : "");
 
   // Manevra banner
-  const man = flightEngine.maneuver || "IDLE";
+  const man = focusEng.maneuver || "IDLE";
   maneuverText.textContent = MANEUVER_LABELS[man] || man;
   const isDanger = man === "BATTERY DEPLETED" || man === "LOW BATT FAILSAFE" || man === "EMERGENCY LANDED";
   const isAvoiding = !isDanger && (man.includes("CLIMB") || man.includes("DODGE") || man.includes("CLEARING"));
@@ -1003,24 +1217,61 @@ function updateHud() {
   maneuverBanner.classList.toggle("charging", man === "CHARGING");
 
   // Engel & Enerji metrikleri
-  if (Number.isFinite(flightEngine.nearestObstacleDist) && flightEngine.nearestObstacleDist < 75) {
-    mObsDist.textContent = `${Math.max(0, flightEngine.nearestObstacleDist).toFixed(1)} m (H:${flightEngine.nearestObstacleHeight.toFixed(0)}m)`;
-    mObsDist.style.color = flightEngine.nearestObstacleDist < 16 ? "#f87171" : flightEngine.nearestObstacleDist < 32 ? "#fbbf24" : "#e2e8f0";
+  if (Number.isFinite(focusEng.nearestObstacleDist) && focusEng.nearestObstacleDist < 75) {
+    mObsDist.textContent = `${Math.max(0, focusEng.nearestObstacleDist).toFixed(1)} m (H:${focusEng.nearestObstacleHeight.toFixed(0)}m)`;
+    mObsDist.style.color = focusEng.nearestObstacleDist < 16 ? "#f87171" : focusEng.nearestObstacleDist < 32 ? "#fbbf24" : "#e2e8f0";
   } else {
-    mObsDist.textContent = "Açık (>75m)";
+    mObsDist.textContent = "Clear (>75m)";
     mObsDist.style.color = "#4ade80";
   }
-  mObsAvoided.textContent = String(flightEngine.avoidedBuildingIds.size);
-  mObsColl.textContent = String(flightEngine.collisionCount);
-  mObsColl.style.color = flightEngine.collisionCount > 0 ? "#ef4444" : "#22c55e";
+  mObsAvoided.textContent = String(focusEng.avoidedBuildingIds.size);
+  mObsColl.textContent = String(focusEng.collisionCount);
+  mObsColl.style.color = focusEng.collisionCount > 0 ? "#ef4444" : "#22c55e";
 
-  mEPlan.textContent = `${flightEngine.plannedEnergy.toFixed(1)} br`;
-  mEReal.textContent = `${flightEngine.actualEnergyUsed.toFixed(1)} br`;
+  // Live Dual Comparison Card
+  rOptBat.textContent = `${droneState.battery}%`;
+  rOptBat.style.color = droneState.battery <= 20 ? "#f87171" : "#4ade80";
+  rOptEng.textContent = `${flightEngine.actualEnergyUsed.toFixed(1)} u`;
+  rOptStat.textContent = droneState.mode;
 
-  if (droneState.currentWp !== lastHighlightedWp) {
-    lastHighlightedWp = droneState.currentWp;
-    highlightActiveWp(droneState.currentWp);
+  rNaiveBat.textContent = `${naiveState.battery}%`;
+  rNaiveBat.style.color = naiveState.battery <= 20 ? "#f87171" : "#fda4af";
+  rNaiveEng.textContent = `${naiveEngine.actualEnergyUsed.toFixed(1)} u`;
+  rNaiveStat.textContent = naiveState.mode;
+
+  const cmp = currentMission?.comparison;
+  mEPlan.textContent = cmp ? `${cmp.optimal_energy.toFixed(1)} / ${cmp.naive_energy.toFixed(1)} u` : "-";
+  mESave.textContent = cmp
+    ? cmp.savings_pct > 0
+      ? `-${cmp.savings_pct.toFixed(1)}% energy`
+      : cmp.naive_feasible === false
+      ? "Feasible w/ CS ✓"
+      : "0%"
+    : "-";
+
+  if (focusState.currentWp !== lastHighlightedWp) {
+    lastHighlightedWp = focusState.currentWp;
+    highlightActiveWp(focusState.currentWp);
   }
+}
+
+function updateRigTransform(rig, st, eng, dt) {
+  const pos = enuToThree(st.x, st.y, st.z);
+  rig.group.position.copy(pos);
+  rig.bodyGroup.rotation.order = "YXZ";
+  rig.bodyGroup.rotation.y = -st.yaw;
+  rig.bodyGroup.rotation.x = st.pitch;
+  rig.bodyGroup.rotation.z = -st.roll;
+
+  const spinSpeed = st.armed || st.z > 0.3 ? 28 + Math.max(0, eng.vz) * 2.2 : 1.5;
+  rig.rotors.forEach((r, idx) => {
+    r.rotation.y += (idx % 2 === 0 ? 1 : -1) * spinSpeed * dt;
+  });
+
+  rig.altGeo.setFromPoints([pos, new THREE.Vector3(pos.x, 0.15, pos.z)]);
+  rig.altLine.computeLineDistances();
+  rig.groundRing.position.set(pos.x, 0.15, pos.z);
+  return pos;
 }
 
 const clock = new THREE.Clock();
@@ -1032,55 +1283,100 @@ function animate() {
   const dt = Math.min(clock.getDelta(), 0.08);
 
   if (!liveConnected && playing) {
-    flightEngine.step(dt, speedMult, droneState, currentMission, (x, y, z) => {
-      appendTrail(enuToThree(x, y, z));
-    });
-    if (flightEngine.finished) {
+    if (routeMode === "race" || routeMode === "optimal") {
+      flightEngine.step(dt, speedMult, droneState, getOptimalMissionView(), (x, y, z) => {
+        appendTrailTo(optTrail, enuToThree(x, y, z));
+      });
+    }
+    if (routeMode === "race" || routeMode === "naive") {
+      naiveEngine.step(dt, speedMult, naiveState, getNaiveMissionView(), (x, y, z) => {
+        appendTrailTo(naiveTrail, enuToThree(x, y, z));
+      });
+    }
+    const allDone =
+      routeMode === "race"
+        ? flightEngine.finished && naiveEngine.finished
+        : routeMode === "naive"
+        ? naiveEngine.finished
+        : flightEngine.finished;
+    if (allDone) {
       playing = false;
       updatePlayButton();
     }
   }
 
-  // Drone 3D pozisyon ve fiziksel eğim
-  const dPos = enuToThree(droneState.x, droneState.y, droneState.z);
-  droneGroup.position.copy(dPos);
-  droneBodyGroup.rotation.order = "YXZ";
-  droneBodyGroup.rotation.y = -droneState.yaw;
-  droneBodyGroup.rotation.x = droneState.pitch;
-  droneBodyGroup.rotation.z = -droneState.roll;
+  // İki drone'un da 3D pozisyon ve eğimini güncelle
+  const optPos = updateRigTransform(optRig, droneState, flightEngine, dt);
+  const naivePos = updateRigTransform(naiveRig, naiveState, naiveEngine, dt);
 
-  // Pervane hızı (tırmanışta daha hızlı)
-  const spinSpeed = droneState.armed || droneState.z > 0.3 ? 28 + Math.max(0, flightEngine.vz) * 2.2 : 1.5;
-  rotors.forEach((r, idx) => {
-    r.rotation.y += (idx % 2 === 0 ? 1 : -1) * spinSpeed * dt;
-  });
+  // LiDAR & algılanan bina vurgusu (yarış modunda ikisinin birleşimi!)
+  const focusState = routeMode === "naive" ? naiveState : droneState;
+  const focusEng = routeMode === "naive" ? naiveEngine : flightEngine;
+  const focusPos = routeMode === "naive" ? naivePos : optPos;
 
-  // İrtifa lazeri ve gölge halkası
-  altLineGeo.setFromPoints([dPos, new THREE.Vector3(dPos.x, 0.15, dPos.z)]);
-  altLine.computeLineDistances();
-  groundRing.position.set(dPos.x, 0.15, dPos.z);
+  updateLidarVisuals(focusState.x, focusState.y, focusState.z, focusEng.lidarRays, !liveConnected && focusEng.showLidar);
+  if (routeMode === "race") {
+    const unionIds = new Set([...flightEngine.activeBuildingIds, ...naiveEngine.activeBuildingIds]);
+    updateBuildingHighlights(unionIds);
+  } else {
+    updateBuildingHighlights(focusEng.activeBuildingIds);
+  }
 
-  // LiDAR ışınları & algılanan bina vurgusu
-  updateLidarVisuals(droneState.x, droneState.y, droneState.z, flightEngine.lidarRays, !liveConnected && flightEngine.showLidar);
-  updateBuildingHighlights(flightEngine.activeBuildingIds);
+  // Şehirdeki arabalar & yayalar (canlı trafik)
+  worldProps.update(dt * Math.min(speedMult, 3));
+
+  // Kamera-drone X-Ray şeffaflaştırma uniform'larını güncelle (yarışta her iki drone için!)
+  xrayUniforms.uCamPos.value.copy(camera.position);
+  xrayUniforms.uDronePos.value.copy(focusPos);
+  xrayUniforms.uDronePos2.value.copy(naivePos);
+  xrayUniforms.uDualXray.value = !liveConnected && routeMode === "race" ? 1.0 : 0.0;
 
   // Kamera modları
   if (cameraMode === "follow") {
-    const backX = -Math.sin(droneState.yaw) * 48;
-    const backZ = Math.cos(droneState.yaw) * 48;
-    const desiredCam = new THREE.Vector3(dPos.x + backX, Math.max(12, dPos.y + 22), dPos.z + backZ);
-    smoothCamPos.lerp(desiredCam, 1 - Math.exp(-4.5 * dt));
-    smoothLookAt.lerp(new THREE.Vector3(dPos.x, dPos.y + 2, dPos.z), 1 - Math.exp(-6.0 * dt));
-    camera.position.copy(smoothCamPos);
-    controls.target.copy(smoothLookAt);
+    if (!liveConnected && routeMode === "race") {
+      // İkili Yarış Dinamik Kadraj Kamerası: İki drone'u birden her zaman ekranda tutar!
+      const mid = new THREE.Vector3().addVectors(optPos, naivePos).multiplyScalar(0.5);
+      const sep = optPos.distanceTo(naivePos);
+      // İki drone arasındaki çizgiye dik bir yayın açısı hesapla (yan yana net görünsünler)
+      let dirX = naivePos.x - optPos.x;
+      let dirZ = naivePos.z - optPos.z;
+      const hLen = Math.hypot(dirX, dirZ);
+      let sideX = -Math.sin(droneState.yaw);
+      let sideZ = Math.cos(droneState.yaw);
+      if (hLen > 6.0) {
+        // İki drone'un eksenine dik, güneye bakan stabil yayın açısı
+        sideX = -dirZ / hLen;
+        sideZ = dirX / hLen;
+        if (sideZ < 0) {
+          sideX = -sideX;
+          sideZ = -sideZ;
+        }
+      }
+      const distBack = Math.min(420, Math.max(62, sep * 0.85 + 38));
+      const camH = Math.min(340, Math.max(mid.y + 38, sep * 0.5 + 32));
+      const desiredCam = new THREE.Vector3(mid.x + sideX * distBack, camH, mid.z + sideZ * distBack);
+      smoothCamPos.lerp(desiredCam, 1 - Math.exp(-2.8 * dt));
+      smoothLookAt.lerp(new THREE.Vector3(mid.x, Math.max(6, mid.y), mid.z), 1 - Math.exp(-4.0 * dt));
+      camera.position.copy(smoothCamPos);
+      controls.target.copy(smoothLookAt);
+    } else {
+      const backX = -Math.sin(focusState.yaw) * 44;
+      const backZ = Math.cos(focusState.yaw) * 44;
+      const camHeight = focusPos.y < 14 ? Math.max(28, focusPos.y + 26) : Math.max(14, focusPos.y + 22);
+      const desiredCam = new THREE.Vector3(focusPos.x + backX, camHeight, focusPos.z + backZ);
+      smoothCamPos.lerp(desiredCam, 1 - Math.exp(-4.5 * dt));
+      smoothLookAt.lerp(new THREE.Vector3(focusPos.x, focusPos.y + 2, focusPos.z), 1 - Math.exp(-6.0 * dt));
+      camera.position.copy(smoothCamPos);
+      controls.target.copy(smoothLookAt);
+    }
   } else if (cameraMode === "fpv") {
-    const fwdX = Math.sin(droneState.yaw);
-    const fwdZ = -Math.cos(droneState.yaw);
-    const eyePos = new THREE.Vector3(dPos.x + fwdX * 3.0, dPos.y + 1.4, dPos.z + fwdZ * 3.0);
+    const fwdX = Math.sin(focusState.yaw);
+    const fwdZ = -Math.cos(focusState.yaw);
+    const eyePos = new THREE.Vector3(focusPos.x + fwdX * 3.0, focusPos.y + 1.4, focusPos.z + fwdZ * 3.0);
     const lookTarget = new THREE.Vector3(
-      dPos.x + fwdX * 65,
-      dPos.y + 1.0 + Math.sin(droneState.pitch) * 35,
-      dPos.z + fwdZ * 65
+      focusPos.x + fwdX * 65,
+      focusPos.y + 1.0 + Math.sin(focusState.pitch) * 35,
+      focusPos.z + fwdZ * 65
     );
     camera.position.lerp(eyePos, 1 - Math.exp(-16 * dt));
     controls.target.lerp(lookTarget, 1 - Math.exp(-14 * dt));

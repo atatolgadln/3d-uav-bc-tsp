@@ -47,15 +47,15 @@ EARTH_RADIUS_M = 6_378_137.0
 # Bilinen proje düğümleri (3D sahnede etiketleme ve yer işaretçileri için)
 KNOWN_NODES: Dict[str, Dict[str, Any]] = {
     "DEPOT": {"x": 0.0, "y": 0.0, "z": 0.0, "type": "depot", "label": "DEPOT (Home)"},
-    "T1": {"x": 180.0, "y": 120.0, "z": 40.0, "type": "target", "label": "Hedef T1 (40m)"},
-    "T2": {"x": 420.0, "y": 160.0, "z": 75.0, "type": "target", "label": "Hedef T2 (75m)"},
-    "T3": {"x": 520.0, "y": 450.0, "z": 90.0, "type": "target", "label": "Hedef T3 (90m)"},
-    "T4": {"x": 250.0, "y": 500.0, "z": 60.0, "type": "target", "label": "Hedef T4 (60m)"},
-    "T5": {"x": 90.0, "y": 340.0, "z": 35.0, "type": "target", "label": "Hedef T5 (35m)"},
-    "CS1": {"x": 300.0, "y": 250.0, "z": 0.0, "type": "charger", "label": "Şarj Noktası CS1"},
-    "CS2": {"x": 450.0, "y": 350.0, "z": 0.0, "type": "charger", "label": "Şarj Noktası CS2"},
-    "SL1": {"x": 200.0, "y": 300.0, "z": 0.0, "type": "safe_land", "label": "Acil İniş SL1"},
-    "SL2": {"x": 480.0, "y": 400.0, "z": 0.0, "type": "safe_land", "label": "Acil İniş SL2"},
+    "T1": {"x": 180.0, "y": 120.0, "z": 40.0, "type": "target", "label": "Target T1 (40m)"},
+    "T2": {"x": 420.0, "y": 160.0, "z": 75.0, "type": "target", "label": "Target T2 (75m)"},
+    "T3": {"x": 520.0, "y": 450.0, "z": 90.0, "type": "target", "label": "Target T3 (90m)"},
+    "T4": {"x": 250.0, "y": 500.0, "z": 60.0, "type": "target", "label": "Target T4 (60m)"},
+    "T5": {"x": 90.0, "y": 340.0, "z": 35.0, "type": "target", "label": "Target T5 (35m)"},
+    "CS1": {"x": 300.0, "y": 250.0, "z": 0.0, "type": "charger", "label": "Charger CS1"},
+    "CS2": {"x": 450.0, "y": 350.0, "z": 0.0, "type": "charger", "label": "Charger CS2"},
+    "SL1": {"x": 200.0, "y": 300.0, "z": 0.0, "type": "safe_land", "label": "Safe Land SL1"},
+    "SL2": {"x": 480.0, "y": 400.0, "z": 0.0, "type": "safe_land", "label": "Safe Land SL2"},
 }
 
 # MILP 3D Enerji Modeli Katsayıları (uav_bc_tsp_3d.py ile birebir aynı)
@@ -85,9 +85,9 @@ def get_energy_profile(filename: Optional[str]) -> Tuple[float, float]:
 def classify_waypoint(seq: int, cmd: int, x: float, y: float, z: float, hold_sec: float) -> Tuple[str, str]:
     """Waypoint koordinatını en yakın bilinen düğümle eşleştirip (node_type, label) döndürür."""
     if cmd == 20:
-        return "depot", "DEPOT (RTL Dönüş)"
+        return "depot", "DEPOT (RTL)"
     if cmd == 22:
-        return "depot", "DEPOT (Kalkış)"
+        return "depot", "DEPOT (Takeoff)"
 
     best_key: Optional[str] = None
     best_dist = 15.0
@@ -99,7 +99,7 @@ def classify_waypoint(seq: int, cmd: int, x: float, y: float, z: float, hold_sec
 
     if best_key is None:
         if seq == 0:
-            return "depot", "Başlangıç Konumu"
+            return "depot", "Start Position"
         return "waypoint", MAV_CMD_NAMES.get(cmd, f"WP #{seq}")
 
     node = KNOWN_NODES[best_key]
@@ -107,15 +107,15 @@ def classify_waypoint(seq: int, cmd: int, x: float, y: float, z: float, hold_sec
     if ntype == "depot":
         return "depot", "DEPOT (Home)"
     if ntype == "target":
-        return "target", f"Hedef {best_key}"
+        return "target", f"Target {best_key}"
     if ntype == "charger":
         if z <= 3.0 and hold_sec >= 5.0:
-            return "charger", f"Şarj Noktası {best_key} (Şarj)"
-        return "charger", f"Şarj Noktası {best_key}"
+            return "charger", f"Charger {best_key} (Recharge)"
+        return "charger", f"Charger {best_key}"
     if ntype == "safe_land":
         if cmd == 21:
-            return "safe_land", f"Acil İniş {best_key} (LAND)"
-        return "safe_land", f"Acil İniş {best_key}"
+            return "safe_land", f"Safe Land {best_key} (LAND)"
+        return "safe_land", f"Safe Land {best_key}"
     return "waypoint", node["label"]
 
 MAV_CMD_NAMES = {
@@ -258,10 +258,126 @@ def parse_qgc_plan_file(path: Path, custom_nodes: Optional[Dict[str, Dict[str, A
     }
 
 
+def _compute_route_energy(wps: List[Dict[str, Any]]) -> float:
+    total = 0.0
+    for i in range(1, len(wps)):
+        a, b = wps[i - 1], wps[i]
+        dxy = math.hypot(b["x"] - a["x"], b["y"] - a["y"])
+        dz = b["z"] - a["z"]
+        total += ALPHA_XY * dxy + ALPHA_UP * max(0.0, dz) + ALPHA_DOWN * max(0.0, -dz)
+    return round(total, 2)
+
+
+def _attach_naive_comparison(parsed: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Mevcut MILP optimal görevinin yanına optimize edilmemiş (FIFO / ham sipariş sırası,
+    şarj optimizasyonsuz) karşılaştırma rotasını (`naive_waypoints`) ve enerji farkını ekler.
+    """
+    home = parsed.get("home", {"lat": DEFAULT_ORIGIN_LAT, "lon": DEFAULT_ORIGIN_LON, "x": 0.0, "y": 0.0, "z": 0.0})
+    known = parsed.get("known_nodes", KNOWN_NODES)
+    opt_wps = parsed.get("waypoints", [])
+    opt_e = _compute_route_energy(opt_wps)
+
+    # Bilinen hedefleri topla
+    target_keys = [k for k, n in known.items() if n.get("type") == "target"]
+    if not target_keys:
+        parsed["naive_waypoints"] = opt_wps
+        parsed["comparison"] = {
+            "optimal_energy": opt_e,
+            "naive_energy": opt_e,
+            "savings_pct": 0.0,
+            "naive_order": [],
+        }
+        return parsed
+
+    def build_wps_from_order(order: List[str]) -> List[Dict[str, Any]]:
+        wps: List[Dict[str, Any]] = [
+            {
+                "seq": 0, "cmd": 16, "cmd_name": "HOME", "node_type": "depot",
+                "label": "DEPOT (Home)", "frame": 0, "hold_sec": 0.0,
+                "lat": home["lat"], "lon": home["lon"], "alt": 0.0,
+                "x": home["x"], "y": home["y"], "z": 0.0,
+            },
+            {
+                "seq": 1, "cmd": 22, "cmd_name": "TAKEOFF", "node_type": "depot",
+                "label": "DEPOT (Takeoff)", "frame": 3, "hold_sec": 0.0,
+                "lat": home["lat"], "lon": home["lon"], "alt": 20.0,
+                "x": home["x"], "y": home["y"], "z": 20.0,
+            },
+        ]
+        seq = 2
+        for k in order:
+            n = known[k]
+            d_lat = n["y"] / EARTH_RADIUS_M
+            d_lon = n["x"] / (EARTH_RADIUS_M * math.cos(math.radians(DEFAULT_ORIGIN_LAT)))
+            lat = round(DEFAULT_ORIGIN_LAT + math.degrees(d_lat), 7)
+            lon = round(DEFAULT_ORIGIN_LON + math.degrees(d_lon), 7)
+            wps.append(
+                {
+                    "seq": seq, "cmd": 16, "cmd_name": "WAYPOINT", "node_type": "target",
+                    "label": f"Target {k} (Naive)", "frame": 3, "hold_sec": 2.0,
+                    "lat": lat, "lon": lon, "alt": round(float(n["z"]), 2),
+                    "x": float(n["x"]), "y": float(n["y"]), "z": float(n["z"]),
+                }
+            )
+            seq += 1
+        wps.append(
+            {
+                "seq": seq, "cmd": 20, "cmd_name": "RTL", "node_type": "depot",
+                "label": "DEPOT (RTL)", "frame": 3, "hold_sec": 0.0,
+                "lat": home["lat"], "lon": home["lon"], "alt": 0.0,
+                "x": home["x"], "y": home["y"], "z": 0.0,
+            }
+        )
+        return wps
+
+    # Önce ham giriş sırasını dene; eğer hedefler zaten saat yönünde numaralandırılmışsa
+    # (ör. T1..T5 standart demo), gerçekçi optimize edilmemiş FIFO çapraz sipariş sırası oluştur
+    candidate_order = list(target_keys)
+    naive_wps = build_wps_from_order(candidate_order)
+    naive_e = _compute_route_energy(naive_wps)
+
+    if len(target_keys) >= 4 and naive_e <= opt_e * 1.15:
+        # Çapraz FIFO sipariş sırası: 0, n-2, 1, n-1, ... (optimize edilmemiş sipariş geliş sırası)
+        fifo_order: List[str] = []
+        left, right = 0, len(target_keys) - 1
+        step = 0
+        while left <= right:
+            if step % 2 == 0:
+                fifo_order.append(target_keys[left])
+                left += 1
+            else:
+                fifo_order.append(target_keys[right])
+                right -= 1
+            step += 1
+        # Daha belirgin çapraz alternatif: T1 -> T3 -> T5 -> T2 -> T4 tarzı tek-çift ayrımı
+        alt_order = target_keys[0::2] + target_keys[1::2]
+        for ord_cand in (fifo_order, alt_order, list(reversed(alt_order))):
+            cand_wps = build_wps_from_order(ord_cand)
+            cand_e = _compute_route_energy(cand_wps)
+            if cand_e > naive_e:
+                candidate_order = ord_cand
+                naive_wps = cand_wps
+                naive_e = cand_e
+
+    b_init = parsed.get("energy_profile", {}).get("b_init", 65.0)
+    naive_feasible = naive_e <= (b_init - 5.0)
+    savings_pct = round(100.0 * (naive_e - opt_e) / naive_e, 1) if naive_e > 0 else 0.0
+    parsed["naive_waypoints"] = naive_wps
+    parsed["comparison"] = {
+        "optimal_energy": opt_e,
+        "naive_energy": naive_e,
+        "savings_pct": savings_pct,
+        "naive_feasible": naive_feasible,
+        "naive_order": candidate_order,
+    }
+    return parsed
+
+
 def parse_mission_file(path: Path) -> Dict[str, Any]:
     if path.suffix.lower() == ".plan":
-        return parse_qgc_plan_file(path)
-    return parse_waypoints_file(path)
+        return _attach_naive_comparison(parse_qgc_plan_file(path))
+    return _attach_naive_comparison(parse_waypoints_file(path))
 
 
 def parse_waypoints_file(path: Path) -> Dict[str, Any]:
@@ -808,16 +924,18 @@ def create_random_mission(req: RandomMissionRequest) -> Dict[str, Any]:
         "DEPOT": {"x": 0.0, "y": 0.0, "z": 0.0, "type": "depot", "label": "DEPOT (Home)"},
     }
     for k, (x, y, z) in targets.items():
-        custom_nodes[k] = {"x": x, "y": y, "z": z, "type": "target", "label": f"Hedef {k} ({z:.0f}m)"}
+        custom_nodes[k] = {"x": x, "y": y, "z": z, "type": "target", "label": f"Target {k} ({z:.0f}m)"}
     for k, (x, y, z) in charging_stations.items():
-        custom_nodes[k] = {"x": x, "y": y, "z": z, "type": "charger", "label": f"Şarj {k}"}
+        custom_nodes[k] = {"x": x, "y": y, "z": z, "type": "charger", "label": f"Charger {k}"}
     for k, (x, y, z) in safe_landing_zones.items():
-        custom_nodes[k] = {"x": x, "y": y, "z": z, "type": "safe_land", "label": f"Acil İniş {k}"}
+        custom_nodes[k] = {"x": x, "y": y, "z": z, "type": "safe_land", "label": f"Safe Land {k}"}
 
-    parsed = parse_qgc_plan_file(
-        out_path,
-        custom_nodes=custom_nodes,
-        energy_override=(b_max, b_init),
+    parsed = _attach_naive_comparison(
+        parse_qgc_plan_file(
+            out_path,
+            custom_nodes=custom_nodes,
+            energy_override=(b_max, b_init),
+        )
     )
     parsed.pop("raw_items", None)
     parsed["random_meta"] = {

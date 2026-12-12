@@ -439,3 +439,86 @@ button.accent:hover:not(:disabled) {
   background: rgba(148, 163, 184, 0.25);
   margin: 0 2px;
 }
+
+.mode-btn {
+  font-size: 11.5px;
+  padding: 6px 8px;
+}
+
+.mode-btn.active-opt {
+  background: rgba(14, 165, 233, 0.28);
+  border-color: rgba(56, 189, 248, 0.7);
+  color: #bae6fd;
+}
+
+.mode-btn.active-naive {
+  background: rgba(244, 63, 94, 0.26);
+  border-color: rgba(251, 113, 133, 0.72);
+  color: #fecdd3;
+}
+
+.mode-btn.active-race {
+  background: linear-gradient(135deg, rgba(14, 165, 233, 0.34), rgba(244, 63, 94, 0.34));
+  border-color: rgba(56, 189, 248, 0.75);
+  color: #f8fafc;
+}
+
+.race-card {
+  border-color: rgba(168, 85, 247, 0.32);
+}
+
+.race-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.race-col {
+  border-radius: 7px;
+  padding: 6px 7px;
+  background: rgba(15, 23, 42, 0.8);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+.race-col.opt {
+  border-color: rgba(45, 212, 191, 0.45);
+}
+
+.race-col.naive {
+  border-color: rgba(251, 113, 133, 0.45);
+}
+
+.race-head {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  color: var(--text-muted);
+}
+
+.race-col.opt .race-head { color: #5eead4; }
+.race-col.naive .race-head { color: #fda4af; }
+
+.race-val {
+  font-size: 15px;
+  font-weight: 700;
+  color: #f8fafc;
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.race-sub {
+  font-size: 11px;
+  color: #cbd5e1;
+  font-variant-numeric: tabular-nums;
+}
+
+.race-stat {
+  font-size: 10px;
+  font-weight: 600;
+  margin-top: 3px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

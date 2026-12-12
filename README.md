@@ -17,6 +17,8 @@
   - Batarya `%0` olduğunda yatay itki anında kesilir (`BATT_EMPTY`), drone bulunduğu güvenli zemin/çatıya inip motorları kapatır (`DISARMED`).
 - **Harita-Bilinçli Rastgele 3D Senaryo Üretici:**
   - Arayüzdeki **🎲 Rastgele 3D Senaryo** butonu her tıklamada binalardan temiz açık zeminlere şarj/iniş pedleri ve binaların üstüne 3D hedefler yerleştirip MILP çözücüyle yeni bir optimal rota üretir.
+- **Optimal (MILP) vs. Optimize Edilmemiş (Naive) Karşılaştırma Modu:**
+  - Arayüzdeki **⚡ Optimal (MILP)** / **🐌 Optimize Edilmemiş** anahtarıyla drone'u hem MILP optimal rotasında hem de optimize edilmemiş FIFO sırasında uçurup 3D sahnede ve enerji kartında birebir kıyaslayabilirsin.
 - **Kamera & Görselleştirme:**
   - `Serbest`, `Takip`, `FPV` (drone gözünden) ve `Üstten` kamera modları.
   - **Planlanan MILP Rota (mor kesikli)** vs. **Gerçek 3D Uçuş İzi (turkuaz)** ve gerçek zamanlı enerji karşılaştırması.
