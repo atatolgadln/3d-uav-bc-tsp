@@ -41,13 +41,13 @@
                     0,
                     0,
                     null,
-                    38.390043,
-                    27.0492196,
-                    20.0
+                    38.3892219,
+                    27.0462856,
+                    2.67
                 ],
                 "type": "SimpleItem",
                 "AMSLAltAboveTerrain": null,
-                "Altitude": 20.0,
+                "Altitude": 2.67,
                 "AltitudeMode": 1
             },
             {
@@ -60,13 +60,13 @@
                     0,
                     0,
                     null,
-                    38.390043,
-                    27.0492196,
-                    1.0
+                    38.3892219,
+                    27.0462856,
+                    -17.33
                 ],
                 "type": "SimpleItem",
                 "AMSLAltAboveTerrain": null,
-                "Altitude": 1.0,
+                "Altitude": -17.33,
                 "AltitudeMode": 1
             },
             {
@@ -79,13 +79,13 @@
                     0,
                     0,
                     null,
-                    38.390043,
-                    27.0492196,
-                    20.0
+                    38.3892219,
+                    27.0462856,
+                    2.67
                 ],
                 "type": "SimpleItem",
                 "AMSLAltAboveTerrain": null,
-                "Altitude": 20.0,
+                "Altitude": 2.67,
                 "AltitudeMode": 1
             },
             {
@@ -98,13 +98,13 @@
                     0,
                     0,
                     null,
-                    38.3893414,
-                    27.0506086,
-                    79.7
+                    38.3890683,
+                    27.0472437,
+                    -4.72
                 ],
                 "type": "SimpleItem",
                 "AMSLAltAboveTerrain": null,
-                "Altitude": 79.7,
+                "Altitude": -4.72,
                 "AltitudeMode": 1
             },
             {
@@ -113,17 +113,17 @@
                 "doJumpId": 6,
                 "frame": 3,
                 "params": [
-                    0,
+                    2,
                     0,
                     0,
                     null,
-                    38.390043,
-                    27.0492196,
-                    20.0
+                    38.3906008,
+                    27.0494385,
+                    -8.87
                 ],
                 "type": "SimpleItem",
                 "AMSLAltAboveTerrain": null,
-                "Altitude": 20.0,
+                "Altitude": -8.87,
                 "AltitudeMode": 1
             },
             {
@@ -132,17 +132,17 @@
                 "doJumpId": 7,
                 "frame": 3,
                 "params": [
-                    10.0,
+                    2,
                     0,
                     0,
                     null,
-                    38.390043,
-                    27.0492196,
-                    1.0
+                    38.3914695,
+                    27.0483199,
+                    -17.49
                 ],
                 "type": "SimpleItem",
                 "AMSLAltAboveTerrain": null,
-                "Altitude": 1.0,
+                "Altitude": -17.49,
                 "AltitudeMode": 1
             },
             {
@@ -151,17 +151,17 @@
                 "doJumpId": 8,
                 "frame": 3,
                 "params": [
-                    0,
+                    2,
                     0,
                     0,
                     null,
-                    38.390043,
-                    27.0492196,
-                    20.0
+                    38.3906943,
+                    27.0481148,
+                    10.47
                 ],
                 "type": "SimpleItem",
                 "AMSLAltAboveTerrain": null,
-                "Altitude": 20.0,
+                "Altitude": 10.47,
                 "AltitudeMode": 1
             },
             {
@@ -174,57 +174,19 @@
                     0,
                     0,
                     null,
-                    38.3916007,
-                    27.049309,
-                    65.7
+                    38.3905703,
+                    27.0467624,
+                    -3.64
                 ],
                 "type": "SimpleItem",
                 "AMSLAltAboveTerrain": null,
-                "Altitude": 65.7,
-                "AltitudeMode": 1
-            },
-            {
-                "autoContinue": true,
-                "command": 16,
-                "doJumpId": 10,
-                "frame": 3,
-                "params": [
-                    2,
-                    0,
-                    0,
-                    null,
-                    38.3912422,
-                    27.0485342,
-                    85.9
-                ],
-                "type": "SimpleItem",
-                "AMSLAltAboveTerrain": null,
-                "Altitude": 85.9,
-                "AltitudeMode": 1
-            },
-            {
-                "autoContinue": true,
-                "command": 16,
-                "doJumpId": 11,
-                "frame": 3,
-                "params": [
-                    2,
-                    0,
-                    0,
-                    null,
-                    38.3917462,
-                    27.0465939,
-                    62.0
-                ],
-                "type": "SimpleItem",
-                "AMSLAltAboveTerrain": null,
-                "Altitude": 62.0,
+                "Altitude": -3.64,
                 "AltitudeMode": 1
             },
             {
                 "autoContinue": true,
                 "command": 20,
-                "doJumpId": 12,
+                "doJumpId": 10,
                 "frame": 2,
                 "params": [
                     0,
@@ -243,19 +205,20 @@
             27.0449,
             55.0
         ],
+        "terrainAware": true,
         "vehicleType": 2,
         "version": 2
     },
     "rallyPoints": {
         "points": [
             [
-                38.3893144,
-                27.0457355,
+                38.3899873,
+                27.0486144,
                 15.0
             ],
             [
-                38.3903026,
-                27.0483818,
+                38.3891896,
+                27.0486293,
                 15.0
             ]
         ],

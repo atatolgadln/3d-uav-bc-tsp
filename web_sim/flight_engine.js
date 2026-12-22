@@ -179,6 +179,8 @@ const LIDAR_ANGLES = [-1.05, -0.62, -0.26, 0.0, 0.26, 0.62, 1.05]; // -60° .. +
 export class RealWorldFlightEngine {
   constructor() {
     this.index = new SpatialBuildingIndex([]);
+    this.terrain = null;
+    this.terrainEnabled = true;
     this.avoidanceEnabled = true;
     this.windEnabled = true;
     this.showLidar = true;
@@ -186,6 +188,10 @@ export class RealWorldFlightEngine {
     this.simTime = 0;
     this.wpIndex = 1;
     this.holdTimer = 0;
+    this.isDropping = false;
+    this.droppedTargets = [];
+    this.visitedWaypoints = new Map();
+    this.finishTime = null;
     this.finished = false;
     this.dodgeSide = 0; // -1 sol, +1 sağ, 0 yok (salınımı önlemek için histerezis)
     this.dodgeHoldTimer = 0;
@@ -215,10 +221,81 @@ export class RealWorldFlightEngine {
     this.index = new SpatialBuildingIndex(buildings || []);
   }
 
+  setTerrain(terrain) {
+    this.terrain = terrain || null;
+  }
+
+  getTerrainZ(x, y) {
+    if (!this.terrainEnabled || !this.terrain) return 0.0;
+    const t = this.terrain;
+    const fx = Math.max(0, Math.min(t.nx - 1, (x - t.min_x) / t.step_m));
+    const fy = Math.max(0, Math.min(t.ny - 1, (y - t.min_y) / t.step_m));
+    const i0 = Math.floor(fx);
+    const j0 = Math.floor(fy);
+    const i1 = Math.min(i0 + 1, t.nx - 1);
+    const j1 = Math.min(j0 + 1, t.ny - 1);
+    const tx = fx - i0;
+    const ty = fy - j0;
+    const arr = t.rel_z;
+    const z00 = arr[j0 * t.nx + i0];
+    const z10 = arr[j0 * t.nx + i1];
+    const z01 = arr[j1 * t.nx + i0];
+    const z11 = arr[j1 * t.nx + i1];
+    const z0 = z00 + (z10 - z00) * tx;
+    const z1 = z01 + (z11 - z01) * tx;
+    return z0 + (z1 - z0) * ty;
+  }
+
+  getTerrainSlopePct(x, y) {
+    if (!this.terrainEnabled || !this.terrain) return 0.0;
+    const d = 5.0;
+    const dzdx = (this.getTerrainZ(x + d, y) - this.getTerrainZ(x - d, y)) / (2 * d);
+    const dzdy = (this.getTerrainZ(x, y + d) - this.getTerrainZ(x, y - d)) / (2 * d);
+    return Math.hypot(dzdx, dzdy) * 100.0;
+  }
+
+  getBuildingRoofZ(b) {
+    if (!this.terrainEnabled || !this.terrain) return b.height;
+    return b.roof_z !== undefined ? b.roof_z : this.getTerrainZ(b.cx, b.cy) + b.height;
+  }
+
+  _wpZ(wp) {
+    if (!wp) return 0.0;
+    return this.terrainEnabled ? wp.z : (wp.flat_z !== undefined ? wp.flat_z : wp.z);
+  }
+
+  _getTargetSurfaceZ(wp) {
+    if (!wp) return 0.0;
+    const gz = this.getTerrainZ(wp.x, wp.y);
+    if (wp.node_type === "charger" || wp.node_type === "safe_land" || wp.node_type === "depot") {
+      return gz;
+    }
+    if (wp.on_roof && wp.roof_z !== undefined) {
+      if (this.terrainEnabled) return wp.roof_z;
+      const baseGz = wp.ground_z !== undefined ? wp.ground_z : 0.0;
+      return Math.max(0.0, wp.roof_z - baseGz);
+    }
+    const near = this.index.queryRadius(wp.x, wp.y, 10.0);
+    let bestRoof = gz;
+    for (let i = 0; i < near.length; i++) {
+      const b = near[i];
+      const info = distanceToPolygon(wp.x, wp.y, b.polygon);
+      if (info.dist <= 5.5) {
+        bestRoof = Math.max(bestRoof, this.getBuildingRoofZ(b));
+      }
+    }
+    return bestRoof;
+  }
+
   reset(droneState, mission) {
     this.simTime = 0;
     this.wpIndex = 1;
     this.holdTimer = 0;
+    this.isDropping = false;
+    this.droppedTargets = [];
+    this.visitedWaypoints = new Map();
+    this.visitedWaypoints.set(0, 0.0);
+    this.finishTime = null;
     this.finished = false;
     this.dodgeSide = 0;
     this.dodgeHoldTimer = 0;
@@ -241,10 +318,12 @@ export class RealWorldFlightEngine {
     const home = mission?.home || { x: 0, y: 0, z: 0, lat: 38.3887, lon: 27.0449 };
     const profile = mission?.energy_profile || { b_max: 65, b_init: 65 };
     this.plannedEnergy = this._estimatePlannedEnergy(mission?.waypoints || []);
+    const startGz = this.getTerrainZ(home.x, home.y);
 
     droneState.x = home.x;
     droneState.y = home.y;
-    droneState.z = 0;
+    droneState.z = startGz;
+    droneState.groundZ = startGz;
     droneState.alt = 0;
     droneState.lat = home.lat;
     droneState.lon = home.lon;
@@ -269,15 +348,15 @@ export class RealWorldFlightEngine {
       const a = wps[i - 1];
       const b = wps[i];
       const dxy = Math.hypot(b.x - a.x, b.y - a.y);
-      const dz = b.z - a.z;
+      const dz = this._wpZ(b) - this._wpZ(a);
       total += ALPHA_XY * dxy + ALPHA_UP * Math.max(0, dz) + ALPHA_DOWN * Math.max(0, -dz);
     }
     return total;
   }
 
-  _windVector(t, z) {
-    if (!this.windEnabled || z < 3.0) return { wx: 0, wy: 0, wz: 0 };
-    const altFactor = Math.min(1.3, 0.4 + z / 60.0);
+  _windVector(t, agl) {
+    if (!this.windEnabled || agl < 3.0) return { wx: 0, wy: 0, wz: 0 };
+    const altFactor = Math.min(1.3, 0.4 + agl / 60.0);
     return {
       wx: (Math.sin(t * 0.43) * 0.9 + Math.cos(t * 1.17) * 0.45) * altFactor,
       wy: (Math.cos(t * 0.37) * 0.85 + Math.sin(t * 0.91) * 0.4) * altFactor,
@@ -306,7 +385,7 @@ export class RealWorldFlightEngine {
       for (let j = 0; j < nearby.length; j++) {
         const b = nearby[j];
         // Drone zaten bu binanın çatısının güvenli üstündeyse ışın engellemez
-        if (z >= b.height + ROOF_MARGIN) continue;
+        if (z >= this.getBuildingRoofZ(b) + ROOF_MARGIN) continue;
         const t = rayPolygonIntersect(x, y, dx, dy, b.polygon, bestT);
         if (t !== null && t < bestT) {
           bestT = t;
@@ -371,7 +450,7 @@ export class RealWorldFlightEngine {
       const d = Math.hypot(n.x - x, n.y - y);
       if (d < bestDist) {
         bestDist = d;
-        best = { key, x: n.x, y: n.y, z: 0, type: n.type, label: n.label || key };
+        best = { key, x: n.x, y: n.y, z: this.getTerrainZ(n.x, n.y), type: n.type, label: n.label || key };
       }
     }
     return best;
@@ -379,12 +458,12 @@ export class RealWorldFlightEngine {
 
   _getRoofFloorAt(x, y, margin = HORIZ_MARGIN) {
     const near = this.index.queryRadius(x, y, margin + 15.0);
-    let maxZ = 0.0;
+    let maxZ = this.getTerrainZ(x, y);
     for (let i = 0; i < near.length; i++) {
       const b = near[i];
       const info = distanceToPolygon(x, y, b.polygon);
       if (info.dist < margin) {
-        maxZ = Math.max(maxZ, b.height);
+        maxZ = Math.max(maxZ, this.getBuildingRoofZ(b));
       }
     }
     return maxZ;
@@ -403,12 +482,14 @@ export class RealWorldFlightEngine {
       this.vx *= Math.exp(-3.2 * dt);
       this.vy *= Math.exp(-3.2 * dt);
       const groundFloor = this._getRoofFloorAt(droneState.x, droneState.y, 2.5);
+      const localGz = this.getTerrainZ(droneState.x, droneState.y);
+      droneState.groundZ = localGz;
       if (droneState.z > groundFloor + 0.35) {
         this.vz = Math.max(-4.5, this.vz - 4.0 * dt);
         droneState.x += this.vx * dt;
         droneState.y += this.vy * dt;
         droneState.z = Math.max(groundFloor, droneState.z + this.vz * dt);
-        droneState.alt = droneState.z;
+        droneState.alt = Math.max(0, droneState.z - this.getTerrainZ(droneState.x, droneState.y));
         droneState.speed = Math.hypot(this.vx, this.vy, this.vz);
         droneState.roll *= Math.exp(-5.0 * dt);
         droneState.pitch *= Math.exp(-5.0 * dt);
@@ -418,7 +499,7 @@ export class RealWorldFlightEngine {
         return;
       }
       droneState.z = groundFloor;
-      droneState.alt = groundFloor;
+      droneState.alt = Math.max(0, groundFloor - localGz);
       this.vx = 0;
       this.vy = 0;
       this.vz = 0;
@@ -430,11 +511,13 @@ export class RealWorldFlightEngine {
       this.maneuver = "BATTERY DEPLETED";
       this.lidarRays = [];
       this.finished = true;
+      if (this.finishTime === null) this.finishTime = this.simTime;
       return;
     }
 
     if (!this.failsafeActive && this.wpIndex >= wps.length) {
       this.finished = true;
+      if (this.finishTime === null) this.finishTime = this.simTime;
       this.vx *= 0.8;
       this.vy *= 0.8;
       this.vz *= 0.8;
@@ -453,7 +536,8 @@ export class RealWorldFlightEngine {
     const curWp = this.wpIndex < wps.length ? wps[this.wpIndex] : null;
     const alreadyHeadingToPad =
       curWp && (curWp.node_type === "charger" || curWp.node_type === "safe_land" || curWp.cmd === 21 || curWp.cmd === 20);
-    if (!this.failsafeActive && !droneState.charging && batRatio <= 0.12 && !alreadyHeadingToPad && droneState.z > 2.0) {
+    const currentAgl = droneState.z - this.getTerrainZ(droneState.x, droneState.y);
+    if (!this.failsafeActive && !droneState.charging && batRatio <= 0.12 && !alreadyHeadingToPad && currentAgl > 2.0) {
       const pad = this._findNearestSafePad(droneState.x, droneState.y, mission?.known_nodes);
       if (pad) {
         this.failsafeActive = true;
@@ -461,7 +545,7 @@ export class RealWorldFlightEngine {
       }
     }
 
-    const target = this.failsafeActive
+    const rawTarget = this.failsafeActive
       ? {
           seq: droneState.currentWp,
           cmd: 21,
@@ -469,15 +553,19 @@ export class RealWorldFlightEngine {
           label: this.failsafeTarget.label,
           x: this.failsafeTarget.x,
           y: this.failsafeTarget.y,
-          z: 0.0,
+          z: this.failsafeTarget.z,
           alt: 0.0,
           hold_sec: this.failsafeTarget.type === "charger" ? 10.0 : 0.0,
         }
       : wps[this.wpIndex];
+    const target = { ...rawTarget, z: this._wpZ(rawTarget) };
     droneState.armed = true;
     droneState.currentWp = target.seq;
 
-    // 1) Bekleme / Şarj (HOVER / CHARGING)
+    const targetGroundZ = this.getTerrainZ(target.x, target.y);
+    const targetSurfaceZ = this._getTargetSurfaceZ(rawTarget);
+
+    // 1) Bekleme / Şarj / Çatıda Paket Bırakma (HOVER / CHARGING / DROP_PKG)
     if (this.holdTimer > 0) {
       this.holdTimer -= dt;
       this.vx *= Math.exp(-5.0 * dt);
@@ -487,32 +575,47 @@ export class RealWorldFlightEngine {
       droneState.roll *= Math.exp(-6.0 * dt);
       droneState.pitch *= Math.exp(-6.0 * dt);
 
-      // Hafif hover salınımı
-      const isCharging = target.alt <= 2.5 && target.hold_sec >= 5.0;
+      const isCharging =
+        target.node_type === "charger" ||
+        (target.alt <= 2.5 && target.hold_sec >= 5.0 && !this.isDropping);
       if (isCharging) {
+        droneState.z = targetGroundZ + 0.25;
+        droneState.groundZ = targetGroundZ;
+        droneState.alt = 0.25;
         droneState.mode = "CHARGING";
         droneState.charging = true;
         droneState.chargingStation = target.label || "Şarj";
         this.maneuver = "CHARGING";
         droneState.energyLeft = Math.min(
           droneState.energyMax,
-          droneState.energyLeft + dt * (droneState.energyMax / Math.max(4.0, target.hold_sec * 0.85))
+          droneState.energyLeft + dt * (droneState.energyMax / Math.max(4.0, (target.hold_sec || 6.0) * 0.85))
         );
         droneState.battery = Math.round((100 * droneState.energyLeft) / droneState.energyMax);
         droneState.voltage = 14.0 + (droneState.energyLeft / droneState.energyMax) * 2.8;
+      } else if (this.isDropping) {
+        droneState.z = targetSurfaceZ + 0.35;
+        droneState.groundZ = targetGroundZ;
+        droneState.alt = Math.max(0, droneState.z - targetGroundZ);
+        droneState.mode = "DROP_PKG";
+        droneState.charging = false;
+        droneState.chargingStation = "";
+        this.maneuver = "DROPPING PKG";
       } else {
         droneState.mode = "HOVER";
         droneState.charging = false;
         droneState.chargingStation = "";
         this.maneuver = "HOVERING";
-        // Hover sırasında hafif rüzgar dengelemesi
-        droneState.z = Math.max(0.5, target.z + Math.sin(this.simTime * 2.2) * 0.25);
-        droneState.alt = droneState.z;
+        droneState.z = Math.max(targetGroundZ + 0.5, target.z + Math.sin(this.simTime * 2.2) * 0.25);
+        droneState.groundZ = targetGroundZ;
+        droneState.alt = Math.max(0, droneState.z - targetGroundZ);
       }
       this.lidarRays = [];
       if (this.holdTimer <= 0) {
+        this.isDropping = false;
+        if (!this.visitedWaypoints.has(target.seq)) {
+          this.visitedWaypoints.set(target.seq, this.simTime);
+        }
         if (this.failsafeActive) {
-          // Şarj istasyonunda dolum bittiyse failsafe'den çıkıp göreve devam et!
           this.failsafeActive = false;
           this.failsafeTarget = null;
         } else {
@@ -530,43 +633,98 @@ export class RealWorldFlightEngine {
     const distXY = Math.hypot(dx, dy);
 
     const isTakeoff = target.cmd === 22;
+    const isTargetDrop = !this.failsafeActive && target.node_type === "target";
     const isLanding =
       this.failsafeActive ||
       target.cmd === 21 ||
-      (target.cmd === 20 && distXY < 10.0) ||
-      (target.z <= 2.5 && distXY < 12.0);
+      target.node_type === "charger" ||
+      target.node_type === "safe_land" ||
+      (target.cmd === 20 && distXY < 12.0) ||
+      (target.alt <= 2.5 && !isTargetDrop && distXY < 12.0);
 
-    // Eğer hedef nokta yer inişi DEĞİLSE ama altında bina varsa, etkin hedef irtifasını çatının üstüne kaldır (asla asılı kalma!)
-    const targetBldH = !isLanding ? this._getRoofFloorAt(target.x, target.y, HORIZ_MARGIN) : 0.0;
-    const effTargetZ = isLanding
-      ? distXY > 10.0
-        ? Math.max(22.0, droneState.z) // İniş pedine yatayda tam yaklaşana kadar alçalma!
-        : target.z
-      : Math.max(target.z, targetBldH > 0 ? targetBldH + ROOF_MARGIN : target.z);
+    const localRoofFloor = this._getRoofFloorAt(droneState.x, droneState.y, HORIZ_MARGIN);
+    const descendingOntoPad = isLanding && distXY <= 8.5;
+    const descendingToRoof = isTargetDrop && distXY <= 6.5;
+
+    let effTargetZ;
+    if (isLanding) {
+      // Şarj istasyonuna/pede yatayda tam üstüne gelene kadar yüksekte kal, sonra dikey olarak yere in!
+      effTargetZ = descendingOntoPad
+        ? targetGroundZ + 0.25
+        : Math.max(targetGroundZ + 22.0, localRoofFloor + ROOF_MARGIN, droneState.z);
+    } else if (isTargetDrop) {
+      // Waypoint hedefine üstten güvenli yaklaş, tam üstünde binanın çatısına/yüzeye temas için dikey alçal!
+      effTargetZ = descendingToRoof
+        ? targetSurfaceZ + 0.35
+        : Math.max(targetSurfaceZ + 14.0, targetGroundZ + 22.0, localRoofFloor + ROOF_MARGIN);
+    } else {
+      const targetBldH = this._getRoofFloorAt(target.x, target.y, HORIZ_MARGIN);
+      effTargetZ = Math.max(target.z, targetBldH > targetGroundZ + 0.5 ? targetBldH + ROOF_MARGIN : target.z);
+    }
 
     const dz = effTargetZ - droneState.z;
     const dist3D = Math.hypot(dx, dy, dz);
 
-    // Hedefe varış kontrolü
-    const arriveTol = isLanding ? 2.2 : 4.5;
-    if (dist3D <= arriveTol && (!isLanding || distXY <= 3.5)) {
-      if (isLanding) {
-        droneState.x = target.x;
-        droneState.y = target.y;
-        droneState.z = target.z;
-        this.vx = 0;
-        this.vy = 0;
-        this.vz = 0;
+    // Hedefe varış / temas kontrolü
+    if (isLanding && distXY <= 3.5 && Math.abs(droneState.z - (targetGroundZ + 0.25)) <= 1.8) {
+      droneState.x = target.x;
+      droneState.y = target.y;
+      droneState.z = targetGroundZ + 0.25;
+      droneState.groundZ = targetGroundZ;
+      droneState.alt = 0.25;
+      this.vx = 0;
+      this.vy = 0;
+      this.vz = 0;
+      if (!this.visitedWaypoints.has(target.seq)) {
+        this.visitedWaypoints.set(target.seq, this.simTime);
       }
-      if (target.hold_sec > 0) {
-        this.holdTimer = target.hold_sec;
+      const chargeHold = target.node_type === "charger" ? Math.max(target.hold_sec || 0, 5.0) : (target.hold_sec || 0);
+      if (chargeHold > 0) {
+        this.holdTimer = chargeHold;
       } else if (this.failsafeActive) {
-        // Güvenli iniş alanına acil iniş tamamlandı
         this.finished = true;
+        if (this.finishTime === null) this.finishTime = this.simTime;
         droneState.armed = false;
         droneState.mode = "EMERG_LAND";
         droneState.speed = 0;
         this.maneuver = "EMERGENCY LANDED";
+      } else {
+        this.wpIndex++;
+      }
+      return;
+    }
+
+    if (isTargetDrop && distXY <= 3.5 && Math.abs(droneState.z - (targetSurfaceZ + 0.35)) <= 1.8) {
+      droneState.x = target.x;
+      droneState.y = target.y;
+      droneState.z = targetSurfaceZ + 0.35;
+      droneState.groundZ = targetGroundZ;
+      droneState.alt = Math.max(0, droneState.z - targetGroundZ);
+      this.vx = 0;
+      this.vy = 0;
+      this.vz = 0;
+      if (!this.visitedWaypoints.has(target.seq)) {
+        this.visitedWaypoints.set(target.seq, this.simTime);
+      }
+      this.isDropping = true;
+      this.holdTimer = Math.max(target.hold_sec || 0, 1.4);
+      this.droppedTargets.push({
+        x: target.x,
+        y: target.y,
+        z: targetSurfaceZ,
+        seq: target.seq,
+        label: target.label || `WP${target.seq}`,
+      });
+      return;
+    }
+
+    const arriveTol = 4.5;
+    if (!isLanding && !isTargetDrop && dist3D <= arriveTol) {
+      if (!this.visitedWaypoints.has(target.seq)) {
+        this.visitedWaypoints.set(target.seq, this.simTime);
+      }
+      if (target.hold_sec > 0) {
+        this.holdTimer = target.hold_sec;
       } else {
         this.wpIndex++;
       }
@@ -584,23 +742,26 @@ export class RealWorldFlightEngine {
     // En yakın bina ve çatı tabanı hesabı
     let nearestDist = Infinity;
     let nearestBld = null;
-    let roofFloorZ = 0.0;
+    let roofFloorZ = this.getTerrainZ(droneState.x, droneState.y);
     let repulseX = 0;
     let repulseY = 0;
 
     for (let i = 0; i < nearby.length; i++) {
       const b = nearby[i];
+      const bRoof = this.getBuildingRoofZ(b);
       const info = distanceToPolygon(droneState.x, droneState.y, b.polygon);
       if (info.dist < nearestDist) {
         nearestDist = info.dist;
         nearestBld = b;
       }
+      const isDropTargetBld =
+        descendingToRoof && distanceToPolygon(target.x, target.y, b.polygon).dist <= 6.0;
       // Drone binanın yatay ayak izi üzerindeyse çatı güvenlik tabanı yükselsin
-      if (info.dist < HORIZ_MARGIN && !isLanding) {
-        roofFloorZ = Math.max(roofFloorZ, b.height + ROOF_MARGIN);
+      if (info.dist < HORIZ_MARGIN && !descendingOntoPad && !isDropTargetBld) {
+        roofFloorZ = Math.max(roofFloorZ, bRoof + ROOF_MARGIN);
       }
       // Yakın duvar itme kuvveti (Potential Field) — sadece drone bina yüksekliğinin altındaysa
-      if (this.avoidanceEnabled && droneState.z < b.height + ROOF_MARGIN && info.dist < 22.0) {
+      if (this.avoidanceEnabled && !isDropTargetBld && droneState.z < bRoof + ROOF_MARGIN && info.dist < 22.0) {
         const effDist = Math.max(0.5, info.dist);
         const strength = Math.pow((22.0 - effDist) / 22.0, 2) * 14.0;
         repulseX += info.nx * strength;
@@ -613,21 +774,27 @@ export class RealWorldFlightEngine {
     this.nearestObstacleHeight = nearestBld ? nearestBld.height : 0;
 
     // 3) İstenen hız vektörü (Cruise + Approach Frenleme)
-    const maxHorizSpeed = isTakeoff || isLanding ? 6.5 : 15.5;
+    const maxHorizSpeed = isTakeoff || descendingOntoPad || descendingToRoof ? 5.5 : 15.5;
     const approachFactor = Math.min(1.0, Math.max(0.22, distXY / 26.0));
     const targetSpeedXY = maxHorizSpeed * approachFactor;
 
     let cmdVx = distXY > 0.5 ? (dx / distXY) * targetSpeedXY : 0;
     let cmdVy = distXY > 0.5 ? (dy / distXY) * targetSpeedXY : 0;
 
-    // İrtifa hedefi: etkin hedef Z ile çatı güvenlik tabanının maksimumu
-    const descendingOntoPad = isLanding && distXY <= 10.0;
-    let desiredZ = Math.max(effTargetZ, descendingOntoPad ? 0.0 : roofFloorZ);
-    // Düz seyirde binaların üstünden hafifçe süzülme
-    if (!isTakeoff && !descendingOntoPad && distXY > 25.0) {
-      desiredZ = Math.max(desiredZ, 20.0);
+    // Eğer bina çatısından yeni kalkıyorsak önce dikey güvenli yüksekliğe çık, sonra yatay hızlan
+    if (!descendingToRoof && !descendingOntoPad && roofFloorZ > droneState.z + 2.0 && distXY > 8.0) {
+      cmdVx *= 0.25;
+      cmdVy *= 0.25;
     }
-    let cmdVz = Math.max(-5.5, Math.min(8.5, (desiredZ - droneState.z) * 1.15));
+
+    // İrtifa hedefi: etkin hedef Z ile çatı güvenlik tabanının maksimumu
+    const localGzNow = this.getTerrainZ(droneState.x, droneState.y);
+    let desiredZ = Math.max(effTargetZ, descendingOntoPad || descendingToRoof ? targetSurfaceZ + 0.25 : roofFloorZ);
+    // Düz seyirde arazinin ve binaların üstünden güvenli süzülme
+    if (!isTakeoff && !descendingOntoPad && !descendingToRoof && distXY > 18.0) {
+      desiredZ = Math.max(desiredZ, localGzNow + 20.0);
+    }
+    let cmdVz = Math.max(-5.8, Math.min(8.8, (desiredZ - droneState.z) * 1.25));
 
     // 4) Aktif 3D Engelden Kaçınma Manevrası (Yukarı Tırmanma + Yanal Dolasma)
     let maneuver = this.failsafeActive
@@ -636,51 +803,52 @@ export class RealWorldFlightEngine {
       ? "TAKEOFF"
       : descendingOntoPad
       ? "LANDING"
+      : descendingToRoof
+      ? "TOUCHDOWN"
       : distXY < 24.0
       ? "APPROACH"
       : "CRUISE";
     if (this.dodgeHoldTimer > 0) this.dodgeHoldTimer -= dt;
 
-    if (this.avoidanceEnabled && !descendingOntoPad && (scan.frontBuilding || Math.hypot(repulseX, repulseY) > 1.2)) {
+    if (
+      this.avoidanceEnabled &&
+      !descendingOntoPad &&
+      !descendingToRoof &&
+      (scan.frontBuilding || Math.hypot(repulseX, repulseY) > 1.2)
+    ) {
       const b = scan.frontBuilding || nearestBld;
       if (b) {
         this.avoidedBuildingIds.add(b.id);
-        const neededZ = b.height + ROOF_MARGIN + 2.5;
+        const neededZ = this.getBuildingRoofZ(b) + ROOF_MARGIN + 2.5;
         const climbGap = neededZ - droneState.z;
 
-        // Hangi yan daha açık? (histerezis ile kararsızlığı önle)
         if (this.dodgeHoldTimer <= 0) {
           this.dodgeSide = scan.leftClearance >= scan.rightClearance ? -1 : 1;
           this.dodgeHoldTimer = 1.6;
         }
 
-        // Yanal teğet birim vektör (scanHeading'e dik)
         const sideAngle = scanHeading + this.dodgeSide * (Math.PI / 2);
         const sideX = Math.sin(sideAngle);
         const sideY = Math.cos(sideAngle);
 
         const urgency = Math.min(1.0, Math.max(0.2, (LIDAR_RANGE - Math.min(scan.minFrontDist, nearestDist)) / LIDAR_RANGE));
 
-        if (climbGap > 0 && climbGap <= 28.0) {
-          // STRATEJİ A: Bina yüksekliği tırmanılabilir -> Anlık yukarı tırman + hafif yanal kavis!
-          cmdVz = Math.max(cmdVz, Math.min(9.0, 4.5 + climbGap * 0.42));
-          // Çok yaklaştıysa yatay hızı düşür ki duvara çarpmadan çatıya yükselsin
-          if (scan.minFrontDist < 24.0) {
-            const slow = Math.max(0.25, scan.minFrontDist / 24.0);
+        if (climbGap > 0 && climbGap <= 34.0) {
+          cmdVz = Math.max(cmdVz, Math.min(9.2, 5.0 + climbGap * 0.45));
+          if (scan.minFrontDist < 26.0) {
+            const slow = Math.max(0.18, scan.minFrontDist / 26.0);
             cmdVx *= slow;
             cmdVy *= slow;
           }
           cmdVx += sideX * 4.5 * urgency + repulseX * 0.7;
           cmdVy += sideY * 4.5 * urgency + repulseY * 0.7;
           maneuver = "CLIMB OVER";
-        } else if (climbGap > 28.0) {
-          // STRATEJİ B: Çok yüksek kule/blok -> Geniş yanal manevra + kademeli tırmanış
-          cmdVx = cmdVx * 0.45 + sideX * 12.5 * urgency + repulseX;
-          cmdVy = cmdVy * 0.45 + sideY * 12.5 * urgency + repulseY;
-          cmdVz = Math.max(cmdVz, 3.8 * urgency);
+        } else if (climbGap > 34.0) {
+          cmdVx = cmdVx * 0.4 + sideX * 12.5 * urgency + repulseX;
+          cmdVy = cmdVy * 0.4 + sideY * 12.5 * urgency + repulseY;
+          cmdVz = Math.max(cmdVz, 4.2 * urgency);
           maneuver = this.dodgeSide < 0 ? "DODGE LEFT" : "DODGE RIGHT";
         } else {
-          // Zaten çatı hizasına yakın -> Hafif yanal itme ile güvenli geçiş
           cmdVx += repulseX * 0.6;
           cmdVy += repulseY * 0.6;
           maneuver = "CLEARING ROOF";
@@ -689,7 +857,7 @@ export class RealWorldFlightEngine {
     }
 
     // Rüzgar etkisi
-    const wind = this._windVector(this.simTime, droneState.z);
+    const wind = this._windVector(this.simTime, Math.max(0, droneState.z - localGzNow));
     cmdVx += wind.wx;
     cmdVy += wind.wy;
     cmdVz += wind.wz;
@@ -730,49 +898,63 @@ export class RealWorldFlightEngine {
 
     let nextX = prevX + this.vx * dt;
     let nextY = prevY + this.vy * dt;
-    let nextZ = Math.max(0.0, prevZ + this.vz * dt);
+    const nextTerrainZ = this.getTerrainZ(nextX, nextY);
+    let nextZ = Math.max(nextTerrainZ + 0.2, prevZ + this.vz * dt);
 
     // 6) Kesin Anti-Çarpışma Güvenlik Kabuğu (0% Bina İçi Geçiş Garantisi)
     if (this.avoidanceEnabled) {
       for (let i = 0; i < nearby.length; i++) {
         const b = nearby[i];
-        if (nextZ >= b.height + 3.5) continue;
+        const bRoof = this.getBuildingRoofZ(b);
+        const isDropTargetBld =
+          descendingToRoof && distanceToPolygon(target.x, target.y, b.polygon).dist <= 6.0;
+        if (isDropTargetBld) {
+          // Hedef bina çatısına dikey iniş: asla çatı içine gömülme
+          if (pointInPolygon(nextX, nextY, b.polygon) && nextZ < bRoof + 0.3) {
+            nextZ = bRoof + 0.3;
+            this.vz = Math.max(0, this.vz);
+          }
+          continue;
+        }
+        if (nextZ >= bRoof + 3.5) continue;
         const info = distanceToPolygon(nextX, nextY, b.polygon);
-        if (info.dist < 3.2) {
-          // Eğer çatıya çok yakınsa üste kaldır, değilse dışarı it
-          if (nextZ >= b.height - 2.5) {
-            nextZ = b.height + 4.2;
-            this.vz = Math.max(this.vz, 3.0);
+        if (info.dist < 3.4) {
+          if (nextZ >= bRoof - 2.5) {
+            nextZ = bRoof + 4.4;
+            this.vz = Math.max(this.vz, 3.2);
           } else {
-            const push = 3.5 - info.dist;
+            const push = 3.8 - info.dist;
             nextX += info.nx * push;
             nextY += info.ny * push;
-            // Duvara doğru hız bileşenini sıfırla ve yukarı tırmanış ver
             const vn = this.vx * info.nx + this.vy * info.ny;
             if (vn < 0) {
               this.vx -= vn * info.nx;
               this.vy -= vn * info.ny;
             }
-            this.vz = Math.max(this.vz, 5.0);
+            this.vz = Math.max(this.vz, 5.2);
           }
           maneuver = "SAFETY CLIMB";
         }
       }
     } else {
-      // Engel önleme kapalıyken çarpışma sayacını (karşılaştırma için) ölç
       for (let i = 0; i < nearby.length; i++) {
         const b = nearby[i];
-        if (nextZ < b.height && pointInPolygon(nextX, nextY, b.polygon)) {
+        const bRoof = this.getBuildingRoofZ(b);
+        if (nextZ < bRoof && pointInPolygon(nextX, nextY, b.polygon)) {
           this.collisionCount++;
           break;
         }
       }
     }
 
+    const finalGz = this.getTerrainZ(nextX, nextY);
+    if (nextZ < finalGz + 0.2) nextZ = finalGz + 0.2;
+
     droneState.x = nextX;
     droneState.y = nextY;
     droneState.z = nextZ;
-    droneState.alt = nextZ;
+    droneState.groundZ = finalGz;
+    droneState.alt = Math.max(0, nextZ - finalGz);
 
     // GPS koordinatlarını güncelle
     if (origin) {

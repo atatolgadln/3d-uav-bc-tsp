@@ -53,6 +53,7 @@ def local_xyz_to_gps(
     z: float,
     origin_lat: float = DEFAULT_ORIGIN_LAT,
     origin_lon: float = DEFAULT_ORIGIN_LON,
+    allow_negative_alt: bool = False,
 ) -> Tuple[float, float, float]:
     """Yerel 3D metre koordinatlarını (x=Doğu, y=Kuzey, z=İrtifa) WGS84 (lat, lon, rel_alt) yapar."""
     earth_radius = 6_378_137.0
@@ -61,7 +62,7 @@ def local_xyz_to_gps(
 
     lat = origin_lat + math.degrees(d_lat)
     lon = origin_lon + math.degrees(d_lon)
-    alt = max(0.0, float(z))
+    alt = float(z) if allow_negative_alt else max(0.0, float(z))
     return round(lat, 7), round(lon, 7), round(alt, 2)
 
 
@@ -99,6 +100,7 @@ def build_qgc_plan(
     takeoff_alt: float = 20.0,
     charge_wait_sec: float = 10.0,
     with_fence: bool = False,
+    terrain_aware: bool = False,
 ) -> Dict:
     """3D BC-TSP MILP çözümünden QGroundControl v5 uyumlu .plan JSON sözlüğü üretir."""
     if result.get("status") != "Optimal" or not result.get("route"):
@@ -109,20 +111,23 @@ def build_qgc_plan(
     used_chargers = set(result.get("used_chargers", []))
 
     home_x, home_y, home_z = coords[route[0]]
-    h_lat, h_lon, h_alt = local_xyz_to_gps(home_x, home_y, home_z, origin_lat, origin_lon)
+    h_lat, h_lon, h_alt = local_xyz_to_gps(
+        home_x, home_y, home_z, origin_lat, origin_lon, allow_negative_alt=terrain_aware
+    )
 
     items: List[Dict] = []
     jump_id = 1
 
     # Kalkış yer seviyesindeyse TAKEOFF ekle
-    if home_z < 5.0:
+    if home_z < 5.0 or terrain_aware:
+        tk_alt = round(home_z + takeoff_alt, 2) if terrain_aware else takeoff_alt
         items.append(
             _simple_item(
                 do_jump_id=jump_id,
                 command=MAV_CMD_NAV_TAKEOFF,
                 frame=MAV_FRAME_GLOBAL_RELATIVE_ALT,
-                params=[0, 0, 0, None, h_lat, h_lon, takeoff_alt],
-                altitude=takeoff_alt,
+                params=[0, 0, 0, None, h_lat, h_lon, tk_alt],
+                altitude=tk_alt,
             )
         )
         jump_id += 1
@@ -141,7 +146,9 @@ def build_qgc_plan(
 
     for node in route[1:]:
         nx, ny, nz = coords[node]
-        lat, lon, alt = local_xyz_to_gps(nx, ny, nz, origin_lat, origin_lon)
+        lat, lon, alt = local_xyz_to_gps(
+            nx, ny, nz, origin_lat, origin_lon, allow_negative_alt=terrain_aware
+        )
 
         if node == "DEPOT_END":
             items.append(
@@ -156,8 +163,10 @@ def build_qgc_plan(
             jump_id += 1
 
         elif node in used_chargers:
-            # Şarj istasyonu: Üstüne gel -> Alçal ve şarj ol -> Tekrar yüksel
-            approach_alt = max(takeoff_alt, 20.0)
+            # Şarj istasyonu: Üstüne gel -> Pedin yüzeyine in ve şarj ol -> Tekrar yüksel
+            base_z = nz if terrain_aware else 0.0
+            approach_alt = round(base_z + max(takeoff_alt, 20.0), 2)
+            charge_alt = round(base_z, 2) if terrain_aware else 0.0
             items.append(
                 _simple_item(
                     do_jump_id=jump_id,
@@ -173,8 +182,8 @@ def build_qgc_plan(
                     do_jump_id=jump_id,
                     command=MAV_CMD_NAV_WAYPOINT,
                     frame=MAV_FRAME_GLOBAL_RELATIVE_ALT,
-                    params=[charge_wait_sec, 0, 0, None, lat, lon, 1.0],
-                    altitude=1.0,
+                    params=[charge_wait_sec, 0, 0, None, lat, lon, charge_alt],
+                    altitude=charge_alt,
                 )
             )
             jump_id += 1
@@ -191,13 +200,16 @@ def build_qgc_plan(
 
         elif node.startswith("SL"):
             # Güvenli acil iniş: Üstüne gel -> LAND
+            base_z = nz if terrain_aware else 0.0
+            sl_approach = round(base_z + 15.0, 2)
+            sl_land = round(base_z, 2)
             items.append(
                 _simple_item(
                     do_jump_id=jump_id,
                     command=MAV_CMD_NAV_WAYPOINT,
                     frame=MAV_FRAME_GLOBAL_RELATIVE_ALT,
-                    params=[0, 0, 0, None, lat, lon, 15.0],
-                    altitude=15.0,
+                    params=[0, 0, 0, None, lat, lon, sl_approach],
+                    altitude=sl_approach,
                 )
             )
             jump_id += 1
@@ -206,15 +218,15 @@ def build_qgc_plan(
                     do_jump_id=jump_id,
                     command=MAV_CMD_NAV_LAND,
                     frame=MAV_FRAME_GLOBAL_RELATIVE_ALT,
-                    params=[0, 0, 0, None, lat, lon, 0.0],
-                    altitude=0.0,
+                    params=[0, 0, 0, None, lat, lon, sl_land],
+                    altitude=sl_land,
                 )
             )
             jump_id += 1
 
         else:
             # 3D hedef noktası (T1..T5): 2 sn hover
-            target_alt = max(alt, 10.0)
+            target_alt = round(alt, 2) if terrain_aware else max(alt, 10.0)
             items.append(
                 _simple_item(
                     do_jump_id=jump_id,
@@ -258,6 +270,7 @@ def build_qgc_plan(
             "hoverSpeed": 5,
             "items": items,
             "plannedHomePosition": [h_lat, h_lon, round(home_amsl + h_alt, 2)],
+            "terrainAware": terrain_aware,
             "vehicleType": QGC_VEHICLE_QUADROTOR,
             "version": 2,
         },

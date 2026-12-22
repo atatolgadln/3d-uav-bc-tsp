@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>3D Real-World UAV Simulator — IEU Campus</title>
-  <link rel="stylesheet" href="/static/style.css?v=10" />
+  <link rel="stylesheet" href="/static/style.css?v=13" />
   <script type="importmap">
     {
       "imports": {
@@ -22,14 +22,20 @@
     <span class="pulse-dot"></span>
     <span id="maneuver-text">READY · AUTONOMOUS 3D FLIGHT</span>
     <span id="map-stats-pill" class="pill-muted">Loading OSM Map...</span>
+    <span id="m-e-save" class="pill-savings">MILP: -</span>
   </div>
 
-  <!-- Left Control Panel -->
+  <!-- Left Control Panel (Auto-collapses to compact bar when simulation starts) -->
   <aside id="left-panel" class="hud-panel">
     <div class="panel-header">
       <div class="panel-title">Real-World 3D UAV Sim</div>
-      <span id="source-badge" class="badge demo">DUAL RACE</span>
+      <div style="display:flex; align-items:center; gap:6px;">
+        <span id="source-badge" class="badge demo">DUAL RACE</span>
+        <button id="btn-toggle-menu" class="icon-btn" title="Minimize / Expand Settings">▴</button>
+      </div>
     </div>
+
+    <div id="left-panel-body" class="panel-body">
 
     <!-- Mission / Route Selection -->
     <div class="section">
@@ -64,6 +70,10 @@
         <label class="toggle-row">
           <input id="chk-wind" type="checkbox" checked />
           <span>Wind &amp; Turbulence</span>
+        </label>
+        <label class="toggle-row">
+          <input id="chk-terrain" type="checkbox" checked />
+          <span>Balçova Terrain Slope (DEM)</span>
         </label>
         <label class="toggle-row">
           <input id="chk-compare-route" type="checkbox" checked />
@@ -119,13 +129,84 @@
         <div class="legend-item"><span class="dot" style="background:#fb7185"></span> Naive Trail</div>
       </div>
     </div>
+    </div>
   </aside>
 
-  <!-- Right Telemetry HUD -->
+  <!-- Left Live Telemetry Panel (Optimal MILP — shown when simulation runs in Dual Race) -->
+  <aside id="opt-telemetry-panel" class="hud-panel opt-panel hidden">
+    <div class="panel-header">
+      <div class="panel-title" style="color:#5eead4">⚡ Optimal (MILP)</div>
+      <div style="display:flex; align-items:center; gap:6px;">
+        <span id="opt-time" class="badge demo">0.0s</span>
+        <span id="opt-arm-badge" class="badge">DISARMED</span>
+      </div>
+    </div>
+
+    <div class="telemetry-grid">
+      <div class="metric">
+        <div class="metric-label">Flight Mode</div>
+        <div id="opt-mode" class="metric-val" style="font-size:13px">STANDBY</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">Active WP</div>
+        <div id="opt-wp" class="metric-val">0 / 0</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">Altitude (Rel)</div>
+        <div id="opt-alt" class="metric-val">0.0 m</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">Speed (3D)</div>
+        <div id="opt-spd" class="metric-val">0.0 m/s</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">Battery</div>
+        <div id="opt-bat" class="metric-val">100%</div>
+        <div id="opt-volt" class="metric-sub">16.8 V</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">Heading &amp; Tilt</div>
+        <div id="opt-yaw" class="metric-val">0°</div>
+        <div id="opt-att" class="metric-sub">R:0° P:0°</div>
+      </div>
+    </div>
+
+    <div class="metric obstacle-card">
+      <div class="metric-label">LiDAR &amp; Energy (Optimal)</div>
+      <div class="obs-row">
+        <span>Nearest Building:</span>
+        <strong id="opt-obs-dist">Clear</strong>
+      </div>
+      <div class="obs-row">
+        <span>Avoided / Collisions:</span>
+        <span><strong id="opt-obs-avoided" style="color:#38bdf8">0</strong> / <strong id="opt-obs-coll" style="color:#22c55e">0</strong></span>
+      </div>
+      <div class="obs-row">
+        <span>Energy Used:</span>
+        <strong id="opt-eng" style="color:#2dd4bf">0.0 u</strong>
+      </div>
+    </div>
+
+    <div class="metric">
+      <div class="metric-label">Optimal Waypoints (✓ Arrival Time)</div>
+      <div id="opt-wp-list" class="wp-list compact-wp-list"></div>
+    </div>
+
+    <div class="metric">
+      <div class="metric-label">Position / Terrain</div>
+      <div id="opt-xyz" class="metric-sub" style="color:#e2e8f0; margin-top:3px">X: 0.0m  Y: 0.0m  Z: 0.0m</div>
+      <div id="opt-terrain" class="metric-sub">Elev: 72.1 m AMSL · Slope: 0%</div>
+    </div>
+  </aside>
+
+  <!-- Right Telemetry HUD (Shows Naive in Dual Race, or Active Drone in Single Mode) -->
   <aside id="right-panel" class="hud-panel">
     <div class="panel-header">
-      <div class="panel-title">Live Telemetry</div>
-      <span id="arm-badge" class="badge">DISARMED</span>
+      <div id="right-panel-title" class="panel-title">Live Telemetry</div>
+      <div style="display:flex; align-items:center; gap:6px;">
+        <span id="right-time" class="badge demo">0.0s</span>
+        <span id="arm-badge" class="badge">DISARMED</span>
+      </div>
     </div>
 
     <div class="telemetry-grid">
@@ -157,54 +238,33 @@
       </div>
     </div>
 
-    <!-- LiDAR Obstacle Detection & Avoidance -->
+    <!-- LiDAR Obstacle Detection & Energy -->
     <div class="metric obstacle-card">
-      <div class="metric-label">LiDAR Obstacle Avoidance</div>
+      <div id="right-lidar-title" class="metric-label">LiDAR &amp; Energy</div>
       <div class="obs-row">
         <span>Nearest Building:</span>
         <strong id="m-obs-dist">Clear</strong>
       </div>
       <div class="obs-row">
-        <span>Buildings Avoided:</span>
-        <strong id="m-obs-avoided" style="color:#38bdf8">0</strong>
+        <span>Avoided / Collisions:</span>
+        <span><strong id="m-obs-avoided" style="color:#38bdf8">0</strong> / <strong id="m-obs-coll" style="color:#22c55e">0</strong></span>
       </div>
       <div class="obs-row">
-        <span>Collisions:</span>
-        <strong id="m-obs-coll" style="color:#22c55e">0</strong>
+        <span>Energy Used:</span>
+        <strong id="m-right-eng" style="color:#fda4af">0.0 u</strong>
       </div>
     </div>
 
-    <!-- Live Race / Optimization Comparison -->
-    <div class="metric race-card">
-      <div class="metric-label">Live Comparison (⚡ MILP vs. 🐌 Non-Optimal)</div>
-      <div class="race-grid">
-        <div class="race-col opt">
-          <div class="race-head">⚡ OPTIMAL</div>
-          <div id="r-opt-bat" class="race-val">100%</div>
-          <div id="r-opt-eng" class="race-sub">0.0 u</div>
-          <div id="r-opt-stat" class="race-stat">READY</div>
-        </div>
-        <div class="race-col naive">
-          <div class="race-head">🐌 NAIVE</div>
-          <div id="r-naive-bat" class="race-val">100%</div>
-          <div id="r-naive-eng" class="race-sub">0.0 u</div>
-          <div id="r-naive-stat" class="race-stat">READY</div>
-        </div>
-      </div>
-      <div class="obs-row" style="margin-top:6px; padding-top:5px; border-top:1px solid rgba(148,163,184,0.16)">
-        <span>MILP Savings:</span>
-        <strong id="m-e-save" style="color:#4ade80">0%</strong>
-      </div>
-      <div class="obs-row">
-        <span>MILP / Naive Plan:</span>
-        <strong id="m-e-plan">0.0 / 0.0 u</strong>
-      </div>
+    <div class="metric">
+      <div id="right-wp-title" class="metric-label">Waypoints (✓ Arrival Time)</div>
+      <div id="right-wp-list" class="wp-list compact-wp-list"></div>
     </div>
 
     <div class="metric">
       <div class="metric-label">Position (Local ENU / GPS)</div>
       <div id="m-xyz" class="metric-sub" style="color:#e2e8f0; margin-top:4px">X: 0.0m  Y: 0.0m  Z: 0.0m</div>
       <div id="m-gps" class="metric-sub">38.388700, 27.044900</div>
+      <div id="m-terrain" class="metric-sub">Elev: 72.1 m AMSL · Slope: 0%</div>
     </div>
   </aside>
 
@@ -221,11 +281,13 @@
     <button id="btn-clear-trail">Clear Trails</button>
     <span class="bar-divider"></span>
     <button id="cam-orbit" class="active-cam">Orbit</button>
-    <button id="cam-follow">Follow</button>
+    <button id="cam-follow">Follow Both</button>
+    <button id="cam-follow-opt">⚡ Follow Opt</button>
+    <button id="cam-follow-naive">🐌 Follow Naive</button>
     <button id="cam-fpv">FPV</button>
     <button id="cam-top">Top</button>
   </div>
 
-  <script type="module" src="/static/app.js?v=10"></script>
+  <script type="module" src="/static/app.js?v=15"></script>
 </body>
 </html>

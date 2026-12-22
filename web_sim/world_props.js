@@ -77,12 +77,14 @@ export class LivingWorldProps {
     this.pedHeadMesh = null;
     this._dummy = new THREE.Object3D();
     this._time = 0;
+    this.sampleTerrainZ = () => 0.0;
   }
 
-  build(mapData, buildingIndex) {
+  build(mapData, buildingIndex, sampleTerrainZ = null) {
     this.group.clear();
     this.cars = [];
     this.pedestrians = [];
+    this.sampleTerrainZ = typeof sampleTerrainZ === "function" ? sampleTerrainZ : () => 0.0;
 
     const roads = mapData.roads || [];
     const rand = mulberry32(20261213);
@@ -112,10 +114,11 @@ export class LivingWorldProps {
         for (let d = 2.5; d < segLen - 2.5; d += step) {
           const cx = x1 + dx * d;
           const cy = y1 + dy * d;
+          const gz = this.sampleTerrainZ(cx, cy);
           const g = new THREE.PlaneGeometry(3.2, 0.28);
           g.rotateX(-Math.PI / 2);
           g.rotateY(angle);
-          g.translate(cx, 0.11, -cy);
+          g.translate(cx, gz + 0.22, -cy);
           const ni = g.index ? g.toNonIndexed() : g;
           if (ni.attributes.uv) ni.deleteAttribute("uv");
           dashGeos.push(ni);
@@ -185,7 +188,8 @@ export class LivingWorldProps {
     const dummy = new THREE.Object3D();
     for (let i = 0; i < spots.length; i++) {
       const p = spots[i];
-      dummy.position.set(p.x, 0, -p.y);
+      const gz = this.sampleTerrainZ(p.x, p.y);
+      dummy.position.set(p.x, gz - 0.15, -p.y);
       dummy.rotation.set(0, rand() * Math.PI * 2, 0);
       dummy.scale.set(p.s, p.s * (0.9 + rand() * 0.35), p.s);
       dummy.updateMatrix();
@@ -366,8 +370,9 @@ export class LivingWorldProps {
         const ry = -s.dx;
         const cx = s.x + rx * c.laneOffset;
         const cy = s.y + ry * c.laneOffset;
+        const gz = this.sampleTerrainZ(cx, cy);
 
-        dummy.position.copy(enuToThree(cx, cy, 0.08));
+        dummy.position.copy(enuToThree(cx, cy, gz + 0.18));
         dummy.rotation.set(0, -Math.atan2(vx, vy), 0);
         dummy.scale.set(1, 1, 1);
         dummy.updateMatrix();
@@ -398,8 +403,9 @@ export class LivingWorldProps {
         const px = s.x + rx * p.sideOffset;
         const py = s.y + ry * p.sideOffset;
         const bob = Math.abs(Math.sin(this._time * 6.5 + p.phase)) * 0.16;
+        const gz = this.sampleTerrainZ(px, py);
 
-        dummy.position.copy(enuToThree(px, py, 0.05 + bob));
+        dummy.position.copy(enuToThree(px, py, gz + 0.12 + bob));
         dummy.rotation.set(0, -Math.atan2(s.dx * p.dir, s.dy * p.dir), 0);
         dummy.scale.set(1, 1, 1);
         dummy.updateMatrix();

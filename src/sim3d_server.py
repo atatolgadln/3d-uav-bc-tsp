@@ -32,7 +32,13 @@ _SRC_DIR = str(Path(__file__).resolve().parent)
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
-from osm_map import is_clear_of_buildings, load_campus_map, max_building_height_near
+from osm_map import (
+    find_building_under,
+    is_clear_of_buildings,
+    load_campus_map,
+    max_building_height_near,
+)
+from terrain import get_terrain_elevation, load_terrain_dem
 
 # Proje dizinleri
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -45,18 +51,27 @@ DEFAULT_ORIGIN_LON = 27.044900
 EARTH_RADIUS_M = 6_378_137.0
 
 # Bilinen proje düğümleri (3D sahnede etiketleme ve yer işaretçileri için)
+# Not: buradaki z değerleri düz taban (home=0) AGL değerleridir; parse_* fonksiyonları
+# DEM kotunu (terrainZ) ve bina çatı kotlarını ayrıca ekler (bkz. _enrich_nodes_with_terrain).
 KNOWN_NODES: Dict[str, Dict[str, Any]] = {
     "DEPOT": {"x": 0.0, "y": 0.0, "z": 0.0, "type": "depot", "label": "DEPOT (Home)"},
-    "T1": {"x": 180.0, "y": 120.0, "z": 40.0, "type": "target", "label": "Target T1 (40m)"},
-    "T2": {"x": 420.0, "y": 160.0, "z": 75.0, "type": "target", "label": "Target T2 (75m)"},
-    "T3": {"x": 520.0, "y": 450.0, "z": 90.0, "type": "target", "label": "Target T3 (90m)"},
-    "T4": {"x": 250.0, "y": 500.0, "z": 60.0, "type": "target", "label": "Target T4 (60m)"},
-    "T5": {"x": 90.0, "y": 340.0, "z": 35.0, "type": "target", "label": "Target T5 (35m)"},
-    "CS1": {"x": 300.0, "y": 250.0, "z": 0.0, "type": "charger", "label": "Charger CS1"},
-    "CS2": {"x": 450.0, "y": 350.0, "z": 0.0, "type": "charger", "label": "Charger CS2"},
-    "SL1": {"x": 200.0, "y": 300.0, "z": 0.0, "type": "safe_land", "label": "Safe Land SL1"},
-    "SL2": {"x": 480.0, "y": 400.0, "z": 0.0, "type": "safe_land", "label": "Safe Land SL2"},
+    "T1": {"x": 180.0, "y": 120.0, "z": 40.0, "type": "target", "label": "Hedef T1 (40m)"},
+    "T2": {"x": 420.0, "y": 160.0, "z": 75.0, "type": "target", "label": "Hedef T2 (75m)"},
+    "T3": {"x": 520.0, "y": 450.0, "z": 90.0, "type": "target", "label": "Hedef T3 (90m)"},
+    "T4": {"x": 250.0, "y": 500.0, "z": 60.0, "type": "target", "label": "Hedef T4 (60m)"},
+    "T5": {"x": 90.0, "y": 340.0, "z": 35.0, "type": "target", "label": "Hedef T5 (35m)"},
+    "CS1": {"x": 300.0, "y": 250.0, "z": 0.0, "type": "charger", "label": "Şarj Noktası CS1"},
+    "CS2": {"x": 450.0, "y": 350.0, "z": 0.0, "type": "charger", "label": "Şarj Noktası CS2"},
+    "SL1": {"x": 200.0, "y": 300.0, "z": 0.0, "type": "safe_land", "label": "Acil İniş SL1"},
+    "SL2": {"x": 480.0, "y": 400.0, "z": 0.0, "type": "safe_land", "label": "Acil İniş SL2"},
 }
+
+# Bina çarpışma önleme: rota bacakları bina çatılarının en az bu kadar üstünden geçer (m)
+HORIZ_CLEARANCE_M = 10.0
+# Waypoint'in üzerindeki binanın kenarına bu kadar yakınsa çatı hedefi sayılır (m)
+ROOF_SNAP_MARGIN_M = 5.0
+# Rota segmenti örnekleme adımı (m)
+SEGMENT_SAMPLE_STEP_M = 2.0
 
 # MILP 3D Enerji Modeli Katsayıları (uav_bc_tsp_3d.py ile birebir aynı)
 ALPHA_XY = 0.05    # Yatay uçuş (birim / metre)
@@ -83,11 +98,12 @@ def get_energy_profile(filename: Optional[str]) -> Tuple[float, float]:
 
 
 def classify_waypoint(seq: int, cmd: int, x: float, y: float, z: float, hold_sec: float) -> Tuple[str, str]:
-    """Waypoint koordinatını en yakın bilinen düğümle eşleştirip (node_type, label) döndürür."""
+    """Waypoint koordinatını en yakın bilinen düğümle eşleştirip (node_type, label) döndürür.
+    `z` burada araziden bağımsız (flat / AGL) referans irtifadır."""
     if cmd == 20:
-        return "depot", "DEPOT (RTL)"
+        return "depot", "DEPOT (RTL Dönüş)"
     if cmd == 22:
-        return "depot", "DEPOT (Takeoff)"
+        return "depot", "DEPOT (Kalkış)"
 
     best_key: Optional[str] = None
     best_dist = 15.0
@@ -99,7 +115,7 @@ def classify_waypoint(seq: int, cmd: int, x: float, y: float, z: float, hold_sec
 
     if best_key is None:
         if seq == 0:
-            return "depot", "Start Position"
+            return "depot", "Başlangıç Konumu"
         return "waypoint", MAV_CMD_NAMES.get(cmd, f"WP #{seq}")
 
     node = KNOWN_NODES[best_key]
@@ -107,16 +123,415 @@ def classify_waypoint(seq: int, cmd: int, x: float, y: float, z: float, hold_sec
     if ntype == "depot":
         return "depot", "DEPOT (Home)"
     if ntype == "target":
-        return "target", f"Target {best_key}"
+        return "target", f"Hedef {best_key}"
     if ntype == "charger":
         if z <= 3.0 and hold_sec >= 5.0:
-            return "charger", f"Charger {best_key} (Recharge)"
-        return "charger", f"Charger {best_key}"
+            return "charger", f"Şarj Noktası {best_key} (Şarj)"
+        return "charger", f"Şarj Noktası {best_key}"
     if ntype == "safe_land":
         if cmd == 21:
-            return "safe_land", f"Safe Land {best_key} (LAND)"
-        return "safe_land", f"Safe Land {best_key}"
+            return "safe_land", f"Acil İniş {best_key} (LAND)"
+        return "safe_land", f"Acil İniş {best_key}"
     return "waypoint", node["label"]
+
+
+def _get_terrain() -> Optional[Dict[str, Any]]:
+    return load_terrain_dem(MISSIONS_DIR / "balcova_dem.json")
+
+
+_CACHED_CAMPUS_BUILDINGS: Optional[List[Dict[str, Any]]] = None
+
+
+def _get_buildings() -> List[Dict[str, Any]]:
+    """Aktif kampüs 3D bina listesini (DEM kotları ile) döndürür."""
+    global _CACHED_CAMPUS_BUILDINGS
+    if _CACHED_CAMPUS_BUILDINGS is None:
+        campus = load_campus_map(MISSIONS_DIR / "ieu_campus_3d.osm")
+        _CACHED_CAMPUS_BUILDINGS = campus.get("buildings", [])
+    return _CACHED_CAMPUS_BUILDINGS
+
+
+def _building_center_xy(bld: Dict[str, Any]) -> Tuple[float, float]:
+    """Binanın çatı yüzeyinin tam ortasında (poligonun kesin içinde) güvenli bir (x, y) noktası döndürür."""
+    poly = bld.get("polygon") or []
+    cx = float(bld.get("cx", 0.0))
+    cy = float(bld.get("cy", 0.0))
+    if not poly:
+        return round(cx, 2), round(cy, 2)
+    if _point_in_poly(cx, cy, poly):
+        return round(cx, 2), round(cy, 2)
+
+    # L/U şekilli binalarda centroid dışarı düşerse: bbox içinde kenarlara en uzak iç noktayı seç
+    min_x, min_y, max_x, max_y = bld["bbox"]
+    best_pt = (cx, cy)
+    best_score = -1.0
+    for ix in range(1, 6):
+        px = min_x + (max_x - min_x) * (ix / 6.0)
+        for iy in range(1, 6):
+            py = min_y + (max_y - min_y) * (iy / 6.0)
+            if not _point_in_poly(px, py, poly):
+                continue
+            # Poligon köşelerine/kenarlarına olan minimum mesafeyi maksimize et
+            min_edge_d = min(math.hypot(px - vx, py - vy) for vx, vy in poly)
+            if min_edge_d > best_score:
+                best_score = min_edge_d
+                best_pt = (px, py)
+    return round(best_pt[0], 2), round(best_pt[1], 2)
+
+
+def _building_roof_for_node(
+    x: float,
+    y: float,
+    buildings: List[Dict[str, Any]],
+    snap_margin: float = ROOF_SNAP_MARGIN_M,
+    fallback_radius: float = 65.0,
+) -> Optional[Dict[str, Any]]:
+    bld = find_building_under(x, y, buildings, snap_margin=snap_margin)
+    if bld is not None:
+        return bld
+    # 5m içinde bina yoksa, yakındaki en uygun (yeterli büyüklükteki) binanın çatısına oturt
+    best_bld = None
+    best_dist = fallback_radius
+    for b in buildings:
+        if "roof_z" not in b:
+            continue
+        bw = b["bbox"][2] - b["bbox"][0]
+        bh = b["bbox"][3] - b["bbox"][1]
+        if bw < 6.0 or bh < 6.0:
+            continue
+        d = math.hypot(float(b["cx"]) - x, float(b["cy"]) - y)
+        if d < best_dist:
+            best_dist = d
+            best_bld = b
+    return best_bld
+
+
+def _enrich_nodes_with_terrain(
+    nodes: Dict[str, Dict[str, Any]],
+    terrain: Optional[Dict[str, Any]],
+    already_terrain_aware: bool = False,
+    buildings: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Düğüm koordinatlarını Balçova DEM kotu (ground_z) ve çatı kotu (roof_z, varsa) ile zenginleştirir.
+
+    - depot / charger / safe_land : z = terrainZ (x,y) — pedler zemine tam oturur.
+    - target : (x,y)'de bina varsa (veya snap_margin içindeyse) z = bina çatı üst kotu (roof_z),
+               yoksa z = terrainZ. Ayrıca `cruise_z` = hedef üstünde güvenli seyir irtifası.
+    """
+    enriched: Dict[str, Dict[str, Any]] = {}
+    for key, node in nodes.items():
+        item = dict(node)
+        x = float(item["x"])
+        y = float(item["y"])
+        raw_z = float(item.get("z", 0.0))
+        gz = get_terrain_elevation(x, y, terrain)
+        item["ground_z"] = gz
+        ntype = item.get("type")
+        if ntype in ("depot", "charger", "safe_land"):
+            item["z"] = gz
+            item["flat_z"] = 0.0
+            item["on_roof"] = False
+            item["roof_z"] = gz
+            item["surface_z"] = gz
+            item["landing_z"] = gz
+            if ntype == "charger":
+                item["label"] = item.get("label") or f"Şarj Noktası {key}"
+                item["label"] = item["label"].replace("Charger ", "Şarj Noktası ").replace("Safe Land ", "Acil İniş ")
+            elif ntype == "safe_land":
+                item["label"] = item["label"].replace("Safe Land ", "Acil İniş ")
+        else:
+            # Havadaki hedef (T1..T5 veya rastgele hedef) — bina varsa çatıya temas etsin
+            bld = _building_roof_for_node(x, y, buildings) if buildings is not None else None
+            if bld is not None and "roof_z" in bld:
+                cx, cy = _building_center_xy(bld)
+                item["x"] = cx
+                item["y"] = cy
+                gz = get_terrain_elevation(cx, cy, terrain)
+                item["ground_z"] = gz
+                roof_z = float(bld["roof_z"])
+                item["roof_z"] = round(roof_z, 2)
+                item["surface_z"] = round(roof_z, 2)
+                item["on_roof"] = True
+                item["building_id"] = bld.get("id")
+                # Görsel/rota hedefi: çatının tam ortasına oturur
+                item["z"] = round(roof_z, 2)
+                item["flat_z"] = round(roof_z - gz, 2)
+                item["cruise_z"] = round(roof_z + HORIZ_CLEARANCE_M, 2)
+                item["landing_z"] = round(roof_z, 2)
+            else:
+                # Çevrede hiç bina yoksa da havada kalmasın — tam zemine otursun!
+                item["z"] = round(gz, 2)
+                item["flat_z"] = 0.0
+                item["roof_z"] = gz
+                item["surface_z"] = gz
+                item["on_roof"] = False
+                item["cruise_z"] = round(gz + HORIZ_CLEARANCE_M + 14.0, 2)
+                item["landing_z"] = round(gz, 2)
+        enriched[key] = item
+    return enriched
+
+
+def _plan_leg_cruise_z(
+    ax: float, ay: float, az: float,
+    bx: float, by: float, bz: float,
+    buildings: List[Dict[str, Any]],
+    clearance: float = HORIZ_CLEARANCE_M,
+) -> float:
+    """
+    (ax,ay,az) -> (bx,by,bz) 3D bacağı için bina çarpışmasını önleyen güvenli seyir irtifası.
+    Segmentin altında/önünde kalan herhangi bir bina varsa max(roof)+clearance üzerinden geçer.
+    """
+    req = max(az, bz)
+    seg_len = math.hypot(bx - ax, by - ay)
+    n = max(1, int(math.ceil(seg_len / SEGMENT_SAMPLE_STEP_M)))
+    y0, y1 = min(ay, by), max(ay, by)
+    x0, x1 = min(ax, bx), max(ax, bx)
+    for b in buildings:
+        min_x, min_y, max_x, max_y = b["bbox"]
+        if max_x < x0 or min_x > x1 or max_y < y0 or min_y > y1:
+            continue
+        roof = float(b.get("roof_z", b.get("height", 0.0))) + clearance
+        if roof <= req + 0.01:
+            continue
+        hit = False
+        for i in range(n + 1):
+            t = i / n
+            px = ax + (bx - ax) * t
+            py = ay + (by - ay) * t
+            if px < min_x or px > max_x or py < min_y or py > max_y:
+                continue
+            if _point_in_poly(px, py, b["polygon"]):
+                hit = True
+                break
+        if hit:
+            req = roof
+    return round(req, 2)
+
+
+def _point_in_poly(px: float, py: float, poly: List[List[float]]) -> bool:
+    inside = False
+    n = len(poly)
+    j = n - 1
+    for i in range(n):
+        xi, yi = poly[i][0], poly[i][1]
+        xj, yj = poly[j][0], poly[j][1]
+        if (yi > py) != (yj > py) and px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi:
+            inside = not inside
+        j = i
+    return inside
+
+
+def _apply_mission_profile(
+    waypoints: List[Dict[str, Any]],
+    buildings: List[Dict[str, Any]],
+    terrain: Optional[Dict[str, Any]],
+    home_gz: float,
+    origin_lat: float = DEFAULT_ORIGIN_LAT,
+    origin_lon: float = DEFAULT_ORIGIN_LON,
+    known_map: Optional[Dict[str, Dict[str, Any]]] = None,
+    target_labels: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """
+    Parçalanmış .plan/.waypoints waypoint listesine 3D bina çarpışma önleyici uçuş profili ekler:
+      - Her waypoint'e `ground_z`, `z` (gerçek temas/target irtifası: çatı varsa roof_z, yoksa terrainZ)
+        ve `cruise_z` (güvenli seyir) alanları hesaplanır.
+      - Charger / SafeLand / Depot pedlerine inen waypoint'ler artık terrainZ'ye oturur.
+      - Ardışık iki waypoint arasındaki segmentin altında bina varsa, bu bacağa
+        `leg_cruise_z` (roof + clearance) atanır.
+      - `flight_path`: [ {"x","y","z","kind","wp_seq"} ] düzleştirilmiş 3D güvenli uçuş profili;
+        yatay seyir `cruise_z` üzerinde yapılır, alçalma/kalkış yalnız hedefin tam üzerinde
+        DİKEY gerçekleşir (yana kayarak binaya girilmez).
+    """
+    out: List[Dict[str, Any]] = []
+    for wp in waypoints:
+        w = dict(wp)
+        x, y = float(w["x"]), float(w["y"])
+        gz = get_terrain_elevation(x, y, terrain)
+        w["ground_z"] = gz
+        cmd = int(w.get("cmd", 16))
+        ntype = w.get("node_type", "waypoint")
+        z_flat = float(w.get("alt", w.get("agl", 0.0)) or 0.0)
+
+        # 1) Temas yüzeyi belirle
+        if ntype in ("depot", "charger", "safe_land") or cmd in (20, 21, 22):
+            surface_z = gz
+            on_roof = False
+            roof_z = gz
+        elif cmd == 16 and z_flat <= 3.0:
+            # Alçak/yere iniş olan ara waypoint (ör. RTL öncesi)
+            surface_z = gz
+            on_roof = False
+            roof_z = gz
+        else:
+            bld = _building_roof_for_node(x, y, buildings, snap_margin=ROOF_SNAP_MARGIN_M)
+            if bld is not None and "roof_z" in bld:
+                cx, cy = _building_center_xy(bld)
+                x, y = cx, cy
+                w["x"] = cx
+                w["y"] = cy
+                gz = get_terrain_elevation(cx, cy, terrain)
+                w["ground_z"] = gz
+                roof_z = round(float(bld["roof_z"]), 2)
+                surface_z = roof_z
+                on_roof = True
+            else:
+                roof_z = gz
+                surface_z = gz
+                on_roof = False
+
+        w["roof_z"] = round(roof_z, 2)
+        w["on_roof"] = on_roof
+        w["surface_z"] = round(surface_z, 2)
+
+        # 2) Gerçek z hedefi:
+        #    - Ped/iniş/depot: terrainZ (yere tam oturur)
+        #    - Bina üstü/kenar hedef: çatı üst yüzeyi (roof_z)
+        #    - Bina yoksa: zemin üstü waypoint (terrainZ + AGL); terrainAware planlarda z zaten kot
+        if ntype in ("depot", "charger", "safe_land") or cmd in (20, 21, 22):
+            target_z = gz
+        elif cmd == 16 and z_flat <= 3.0:
+            target_z = gz
+        elif on_roof:
+            target_z = round(roof_z, 2)
+        elif ntype == "target":
+            target_z = round(gz, 2)
+        elif w.get("_terrain_aware"):
+            target_z = round(max(float(w.get("raw_z", gz + z_flat)), max(gz, roof_z)), 2)
+        else:
+            target_z = round(gz + max(z_flat, 0.0), 2)
+        w["z"] = round(target_z, 2)
+        w["alt"] = round(max(0.0, target_z - gz), 2)
+        w["agl"] = round(max(0.0, target_z - gz), 2)
+        w["flat_z"] = round(max(0.0, w["alt"]), 2)
+        w.pop("_terrain_aware", None)
+        w.pop("raw_z", None)
+        out.append(w)
+
+    # 3) Bina çarpışma önleyici seyir irtifaları (leg_cruise_z)
+    for i, w in enumerate(out):
+        x, y, z = float(w["x"]), float(w["y"]), float(w["z"])
+        cmd = int(w.get("cmd", 16))
+        ntype = w.get("node_type", "waypoint")
+        # Kendi (x,y) üzerindeki binanın güvenli üstü
+        own_roof = 0.0
+        for b in buildings:
+            min_x, min_y, max_x, max_y = b["bbox"]
+            if x < min_x or x > max_x or y < min_y or y > max_y:
+                continue
+            if _point_in_poly(x, y, b["polygon"]):
+                own_roof = max(own_roof, float(b.get("roof_z", b.get("height", 0.0))))
+        is_pad_or_land = cmd in (20, 21) or ntype in ("charger", "safe_land", "depot")
+        if is_pad_or_land:
+            # Ped/iniş noktası: seyir irtifası yere değil, yer üstü güvenli yaklaşma irtifası
+            cruise = max(z + 22.0, own_roof + HORIZ_CLEARANCE_M, gz + 22.0)
+        else:
+            # Hedef/waypoint: seyir irtifası kendi temas kotu ve üstündeki binanın +10m üstü
+            cruise = max(z, own_roof, gz) + HORIZ_CLEARANCE_M
+        w["cruise_z"] = round(cruise, 2)
+
+        if i > 0:
+            p = out[i - 1]
+            pz = float(p["z"])
+            leg = _plan_leg_cruise_z(
+                float(p["x"]), float(p["y"]), float(p["z"]),
+                x, y, z,
+                buildings,
+                clearance=HORIZ_CLEARANCE_M,
+            )
+            # Bacak seyri: her iki uç koordinatın +clearance üstü ve segment üstü binaların en yükseği
+            leg_cruise = max(leg, float(pz), float(w["z"])) + HORIZ_CLEARANCE_M
+            w["leg_cruise_z"] = round(leg_cruise, 2)
+            w["leg_from"] = int(p.get("seq", i - 1))
+
+    # 3b) Özel harita düğümleriyle (custom_nodes: CS/SL/T) ve komut türleriyle yeniden eşleştir.
+    known_nodes = known_map if known_map is not None else KNOWN_NODES
+    for w in out:
+        x, y = float(w["x"]), float(w["y"])
+        cmd = int(w.get("cmd", 16))
+        ntype = w.get("node_type", "waypoint")
+        match_type = None
+        match_key = None
+        for k, n in known_nodes.items():
+            if abs(float(n.get("x", 1e9)) - x) < 1.5 and abs(float(n.get("y", 1e9)) - y) < 1.5:
+                match_type = n.get("type")
+                match_key = k
+                break
+        if match_type == "charger":
+            ntype = "charger"
+            if float(w.get("hold_sec", 0)) >= 5.0:
+                w["label"] = f"Şarj Noktası {match_key} (Şarj)"
+            else:
+                w["label"] = f"Şarj Noktası {match_key}"
+        elif match_type == "safe_land":
+            ntype = "safe_land"
+            w["label"] = f"Acil İniş {match_key}"
+        elif match_type == "target" and ntype == "waypoint":
+            ntype = "target"
+            w["label"] = f"Hedef {match_key}"
+        elif match_type == "depot" and ntype == "waypoint":
+            ntype = "depot"
+        if cmd == 21:
+            ntype = "safe_land"
+            w["label"] = "Acil İniş (LAND)"
+        elif cmd in (20, 22):
+            ntype = "depot"
+        w["node_type"] = ntype
+
+    # 4) Düzleştirilmiş 3D güvenli uçuş profili (frontend / backend çizim ve simülasyon için)
+    flight_path: List[Dict[str, Any]] = []
+    for i, w in enumerate(out):
+        x, y, z = float(w["x"]), float(w["y"]), float(w["z"])
+        cmd = int(w.get("cmd", 16))
+        ntype = w.get("node_type", "waypoint")
+        seq = int(w.get("seq", i))
+        if i == 0:
+            flight_path.append({"x": x, "y": y, "z": z, "kind": "origin", "wp_seq": seq})
+            continue
+        p = out[i - 1]
+        px, py, pz = float(p["x"]), float(p["y"]), float(p["z"])
+
+        kind = "WAYPOINT"
+        if ntype == "target" and cmd == 16:
+            kind = "TARGET"
+        elif ntype == "charger":
+            kind = "CHARGE"
+        elif ntype == "safe_land" or cmd == 21:
+            kind = "LAND"
+        elif ntype == "depot" or cmd in (20, 22):
+            kind = "DEPOT"
+        elif w.get("on_roof"):
+            # Rastgele görevlerde bina üstü özel hedefler: çatıya temas eden TARGET
+            kind = "TARGET"
+
+        # 1) Bacak seyir irtifası: altındaki herhangi bir binanın çatısının en az +HORIZ_CLEARANCE_M üstü
+        leg_cruise = round(
+            max(
+                float(w.get("leg_cruise_z", 0.0)),
+                max(pz, z) + HORIZ_CLEARANCE_M,
+                home_gz + 15.0,
+            ),
+            2,
+        )
+        # 2) Önceki noktanın TAM ÜZERİNDE dikey kalkış (bina duvarına yana sürüklenmez)
+        if leg_cruise > pz + 0.05:
+            flight_path.append({"x": px, "y": py, "z": leg_cruise, "kind": "climb", "wp_seq": seq})
+        # 3) Bina güvenli üst kotunda yatay seyir
+        flight_path.append({"x": x, "y": y, "z": leg_cruise, "kind": "cruise", "wp_seq": seq, "wp_kind": kind})
+        # 4) Hedefin TAM ÜZERİNDE dikey alçalma / çatı-zemin teması
+        if leg_cruise > z + 0.05:
+            if kind == "TARGET":
+                touch_kind = "touch"
+            elif kind == "CHARGE":
+                touch_kind = "charge_touch"
+            elif kind == "LAND":
+                touch_kind = "land_touch"
+            else:
+                touch_kind = "descend"
+            flight_path.append(
+                {"x": x, "y": y, "z": z, "kind": touch_kind, "wp_seq": seq, "wp_kind": kind}
+            )
+    return {"waypoints": out, "flight_path": flight_path}
 
 MAV_CMD_NAMES = {
     16: "WAYPOINT",
@@ -176,11 +591,15 @@ def parse_qgc_plan_file(path: Path, custom_nodes: Optional[Dict[str, Dict[str, A
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Geçersiz .plan JSON dosyası: {exc}") from exc
 
+    terrain = _get_terrain()
+    buildings = _get_buildings()
     mission = data.get("mission", {})
+    is_terrain_aware = bool(mission.get("terrainAware", False))
     planned_home = mission.get("plannedHomePosition", [DEFAULT_ORIGIN_LAT, DEFAULT_ORIGIN_LON, 0.0])
     home_lat = float(planned_home[0]) if len(planned_home) >= 2 else DEFAULT_ORIGIN_LAT
     home_lon = float(planned_home[1]) if len(planned_home) >= 2 else DEFAULT_ORIGIN_LON
     home_xyz = gps_to_local_xyz(home_lat, home_lon, 0.0)
+    home_gz = get_terrain_elevation(home_xyz[0], home_xyz[1], terrain)
 
     raw_items: List[Tuple] = []
     waypoints: List[Dict[str, Any]] = [
@@ -195,9 +614,16 @@ def parse_qgc_plan_file(path: Path, custom_nodes: Optional[Dict[str, Dict[str, A
             "lat": home_lat,
             "lon": home_lon,
             "alt": 0.0,
+            "agl": 0.0,
+            "ground_z": home_gz,
+            "flat_z": 0.0,
             "x": home_xyz[0],
             "y": home_xyz[1],
-            "z": 0.0,
+            "z": home_gz,
+            "cruise_z": round(home_gz + 20.0, 2),
+            "roof_z": home_gz,
+            "surface_z": home_gz,
+            "on_roof": False,
         }
     ]
     raw_items.append((0, 1, 0, 16, 0.0, 0.0, 0.0, 0.0, home_lat, home_lon, 0.0, 1))
@@ -216,45 +642,79 @@ def parse_qgc_plan_file(path: Path, custom_nodes: Optional[Dict[str, Dict[str, A
 
         if cmd == 20:  # RTL
             lat_eff, lon_eff = home_lat, home_lon
-            x, y, z = home_xyz[0], home_xyz[1], 0.0
+            x, y = home_xyz[0], home_xyz[1]
+            gz = home_gz
+            z = gz
+            flat_z = 0.0
+            agl = 0.0
         else:
             lat_eff = float(params[4]) if len(params) > 4 and params[4] is not None else home_lat
             lon_eff = float(params[5]) if len(params) > 5 and params[5] is not None else home_lon
             alt_val = item.get("Altitude")
             if alt_val is None:
                 alt_val = params[6] if len(params) > 6 and params[6] is not None else 0.0
-            x, y, z = gps_to_local_xyz(lat_eff, lon_eff, float(alt_val))
+            x, y, raw_z = gps_to_local_xyz(lat_eff, lon_eff, float(alt_val))
+            gz = get_terrain_elevation(x, y, terrain)
+            if is_terrain_aware:
+                z = round(raw_z, 2)
+                agl = round(z - gz, 2)
+                flat_z = round(max(0.0, agl), 2)
+            else:
+                # Eski (terrainAware=False) planlarda z home'a göredir: hedef kotu terrainZ + rel_alt
+                flat_z = round(raw_z, 2)
+                agl = round(raw_z, 2)
+                z = round(gz + raw_z, 2)
 
-        raw_items.append((seq, 0, frame, cmd, p1, p2, p3, p4, lat_eff, lon_eff, z, 1))
-        node_type, label = classify_waypoint(seq, cmd, x, y, z, p1)
-        waypoints.append(
-            {
-                "seq": seq,
-                "cmd": cmd,
-                "cmd_name": MAV_CMD_NAMES.get(cmd, f"CMD_{cmd}"),
-                "node_type": node_type,
-                "label": label,
-                "frame": frame,
-                "hold_sec": p1,
-                "lat": lat_eff,
-                "lon": lon_eff,
-                "alt": round(z, 2),
-                "x": x,
-                "y": y,
-                "z": z,
-            }
-        )
+        raw_items.append((seq, 0, frame, cmd, p1, p2, p3, p4, lat_eff, lon_eff, agl, 1))
+        node_type, label = classify_waypoint(seq, cmd, x, y, agl, p1)
+        wa = {
+            "seq": seq,
+            "cmd": cmd,
+            "cmd_name": MAV_CMD_NAMES.get(cmd, f"CMD_{cmd}"),
+            "node_type": node_type,
+            "label": label,
+            "frame": frame,
+            "hold_sec": p1,
+            "lat": lat_eff,
+            "lon": lon_eff,
+            "alt": round(agl, 2),
+            "agl": round(agl, 2),
+            "ground_z": gz,
+            "flat_z": flat_z,
+            "x": x,
+            "y": y,
+            "z": z,
+        }
+        if is_terrain_aware:
+            wa["_terrain_aware"] = True
+            wa["raw_z"] = round(z, 2)
+        waypoints.append(wa)
         seq += 1
 
+    base_nodes = custom_nodes if custom_nodes is not None else KNOWN_NODES
+    prof = _apply_mission_profile(
+        waypoints, buildings, terrain, home_gz, home_lat, home_lon, known_map=base_nodes
+    )
+    waypoints = prof["waypoints"]
     b_max, b_init = energy_override if energy_override else get_energy_profile(path.name)
     return {
         "filename": path.name,
         "origin": {"lat": DEFAULT_ORIGIN_LAT, "lon": DEFAULT_ORIGIN_LON},
-        "home": {"lat": home_lat, "lon": home_lon, "x": home_xyz[0], "y": home_xyz[1], "z": 0.0},
+        "home": {
+            "lat": home_lat,
+            "lon": home_lon,
+            "x": home_xyz[0],
+            "y": home_xyz[1],
+            "z": home_gz,
+            "ground_z": home_gz,
+        },
         "energy_profile": {"b_max": b_max, "b_init": b_init},
         "waypoints": waypoints,
+        "flight_path": prof["flight_path"],
         "raw_items": raw_items,
-        "known_nodes": custom_nodes if custom_nodes is not None else KNOWN_NODES,
+        "known_nodes": _enrich_nodes_with_terrain(
+            base_nodes, terrain, already_terrain_aware=is_terrain_aware, buildings=buildings
+        ),
     }
 
 
@@ -268,7 +728,21 @@ def _compute_route_energy(wps: List[Dict[str, Any]]) -> float:
     return round(total, 2)
 
 
-def _attach_naive_comparison(parsed: Dict[str, Any]) -> Dict[str, Any]:
+def _apply_profile_to_wps(
+    wps: List[Dict[str, Any]],
+    buildings: List[Dict[str, Any]],
+    terrain: Optional[Dict[str, Any]],
+    home_gz: float,
+    known_map: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Bir waypoint listesine terrainZ / çatı / çarpışma önleyici seyir profili uygular."""
+    return _apply_mission_profile(wps, buildings, terrain, home_gz, known_map=known_map)
+
+
+def _attach_naive_comparison(
+    parsed: Dict[str, Any],
+    known_map: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     """
     Mevcut MILP optimal görevinin yanına optimize edilmemiş (FIFO / ham sipariş sırası,
     şarj optimizasyonsuz) karşılaştırma rotasını (`naive_waypoints`) ve enerji farkını ekler.
@@ -277,11 +751,17 @@ def _attach_naive_comparison(parsed: Dict[str, Any]) -> Dict[str, Any]:
     known = parsed.get("known_nodes", KNOWN_NODES)
     opt_wps = parsed.get("waypoints", [])
     opt_e = _compute_route_energy(opt_wps)
+    terrain = _get_terrain()
+    buildings = _get_buildings()
+    home_gz = float(home.get("ground_z", home.get("z", 0.0)) or 0.0)
+    if known_map is None:
+        known_map = known
 
     # Bilinen hedefleri topla
     target_keys = [k for k, n in known.items() if n.get("type") == "target"]
     if not target_keys:
         parsed["naive_waypoints"] = opt_wps
+        parsed["naive_flight_path"] = parsed.get("flight_path", [])
         parsed["comparison"] = {
             "optimal_energy": opt_e,
             "naive_energy": opt_e,
@@ -296,13 +776,13 @@ def _attach_naive_comparison(parsed: Dict[str, Any]) -> Dict[str, Any]:
                 "seq": 0, "cmd": 16, "cmd_name": "HOME", "node_type": "depot",
                 "label": "DEPOT (Home)", "frame": 0, "hold_sec": 0.0,
                 "lat": home["lat"], "lon": home["lon"], "alt": 0.0,
-                "x": home["x"], "y": home["y"], "z": 0.0,
+                "x": home["x"], "y": home["y"], "z": home_gz,
             },
             {
                 "seq": 1, "cmd": 22, "cmd_name": "TAKEOFF", "node_type": "depot",
-                "label": "DEPOT (Takeoff)", "frame": 3, "hold_sec": 0.0,
+                "label": "DEPOT (Kalkış)", "frame": 3, "hold_sec": 0.0,
                 "lat": home["lat"], "lon": home["lon"], "alt": 20.0,
-                "x": home["x"], "y": home["y"], "z": 20.0,
+                "x": home["x"], "y": home["y"], "z": round(home_gz + 20.0, 2),
             },
         ]
         seq = 2
@@ -312,21 +792,30 @@ def _attach_naive_comparison(parsed: Dict[str, Any]) -> Dict[str, Any]:
             d_lon = n["x"] / (EARTH_RADIUS_M * math.cos(math.radians(DEFAULT_ORIGIN_LAT)))
             lat = round(DEFAULT_ORIGIN_LAT + math.degrees(d_lat), 7)
             lon = round(DEFAULT_ORIGIN_LON + math.degrees(d_lon), 7)
+            # Hedef kotu: önce hedefin kendi yüzeyi (varsa çatı), yoksa terrainZ + AGL
+            gz = get_terrain_elevation(float(n["x"]), float(n["y"]), terrain)
+            if n.get("on_roof") and n.get("z") is not None:
+                target_z = float(n["z"])
+            else:
+                agl = float(n.get("flat_z", 0.0) or 0.0)
+                if agl <= 0.0:
+                    agl = 20.0
+                target_z = round(gz + agl, 2)
             wps.append(
                 {
                     "seq": seq, "cmd": 16, "cmd_name": "WAYPOINT", "node_type": "target",
-                    "label": f"Target {k} (Naive)", "frame": 3, "hold_sec": 2.0,
-                    "lat": lat, "lon": lon, "alt": round(float(n["z"]), 2),
-                    "x": float(n["x"]), "y": float(n["y"]), "z": float(n["z"]),
+                    "label": f"Hedef {k} (Naive)", "frame": 3, "hold_sec": 2.0,
+                    "lat": lat, "lon": lon, "alt": round(max(0.0, target_z - gz), 2),
+                    "x": float(n["x"]), "y": float(n["y"]), "z": round(target_z, 2),
                 }
             )
             seq += 1
         wps.append(
             {
                 "seq": seq, "cmd": 20, "cmd_name": "RTL", "node_type": "depot",
-                "label": "DEPOT (RTL)", "frame": 3, "hold_sec": 0.0,
+                "label": "DEPOT (RTL Dönüş)", "frame": 3, "hold_sec": 0.0,
                 "lat": home["lat"], "lon": home["lon"], "alt": 0.0,
-                "x": home["x"], "y": home["y"], "z": 0.0,
+                "x": home["x"], "y": home["y"], "z": home_gz,
             }
         )
         return wps
@@ -360,10 +849,16 @@ def _attach_naive_comparison(parsed: Dict[str, Any]) -> Dict[str, Any]:
                 naive_wps = cand_wps
                 naive_e = cand_e
 
+    # Naive rotaya da terrain / çatı / bina çarpışma önleyici profili uygula
+    naive_prof = _apply_profile_to_wps(naive_wps, buildings, terrain, home_gz, known_map=known_map)
+    naive_wps = naive_prof["waypoints"]
+    naive_e = _compute_route_energy(naive_wps)
+
     b_init = parsed.get("energy_profile", {}).get("b_init", 65.0)
     naive_feasible = naive_e <= (b_init - 5.0)
     savings_pct = round(100.0 * (naive_e - opt_e) / naive_e, 1) if naive_e > 0 else 0.0
     parsed["naive_waypoints"] = naive_wps
+    parsed["naive_flight_path"] = naive_prof["flight_path"]
     parsed["comparison"] = {
         "optimal_energy": opt_e,
         "naive_energy": naive_e,
@@ -386,9 +881,12 @@ def parse_waypoints_file(path: Path) -> Dict[str, Any]:
     if not lines or not lines[0].strip().startswith("QGC WPL"):
         raise HTTPException(status_code=400, detail="Geçersiz QGC WPL 110 dosya biçimi.")
 
+    terrain = _get_terrain()
+    buildings = _get_buildings()
     raw_items: List[Tuple] = []
     waypoints: List[Dict[str, Any]] = []
     home_xyz = (0.0, 0.0, 0.0)
+    home_gz = get_terrain_elevation(0.0, 0.0, terrain)
     home_gps = (DEFAULT_ORIGIN_LAT, DEFAULT_ORIGIN_LON, 0.0)
 
     for line in lines[1:]:
@@ -414,15 +912,24 @@ def parse_waypoints_file(path: Path) -> Dict[str, Any]:
         if seq == 0:
             home_gps = (lat, lon, alt)
             home_xyz = gps_to_local_xyz(lat, lon, alt)
+            home_gz = get_terrain_elevation(home_xyz[0], home_xyz[1], terrain)
 
         if cmd == 20:  # RTL -> Home noktasına dön
-            x, y, z = home_xyz[0], home_xyz[1], 0.0
+            x, y = home_xyz[0], home_xyz[1]
             lat_eff, lon_eff = home_gps[0], home_gps[1]
+            gz = home_gz
+            z = gz
+            flat_z = 0.0
+            agl = 0.0
         else:
-            x, y, z = gps_to_local_xyz(lat, lon, alt)
+            x, y, raw_z = gps_to_local_xyz(lat, lon, alt)
             lat_eff, lon_eff = lat, lon
+            gz = get_terrain_elevation(x, y, terrain)
+            flat_z = round(raw_z, 2)
+            agl = round(raw_z, 2)
+            z = round(gz + raw_z, 2)
 
-        node_type, label = classify_waypoint(seq, cmd, x, y, z, p1)
+        node_type, label = classify_waypoint(seq, cmd, x, y, agl, p1)
         waypoints.append(
             {
                 "seq": seq,
@@ -434,22 +941,39 @@ def parse_waypoints_file(path: Path) -> Dict[str, Any]:
                 "hold_sec": p1,
                 "lat": lat_eff,
                 "lon": lon_eff,
-                "alt": round(z, 2),
+                "alt": round(agl, 2),
+                "agl": round(agl, 2),
+                "ground_z": gz,
+                "flat_z": flat_z,
                 "x": x,
                 "y": y,
                 "z": z,
             }
         )
 
+    prof = _apply_mission_profile(
+        waypoints, buildings, terrain, home_gz, home_gps[0], home_gps[1], known_map=KNOWN_NODES
+    )
+    waypoints = prof["waypoints"]
     b_max, b_init = get_energy_profile(path.name)
     return {
         "filename": path.name,
         "origin": {"lat": DEFAULT_ORIGIN_LAT, "lon": DEFAULT_ORIGIN_LON},
-        "home": {"lat": home_gps[0], "lon": home_gps[1], "x": home_xyz[0], "y": home_xyz[1], "z": home_xyz[2]},
+        "home": {
+            "lat": home_gps[0],
+            "lon": home_gps[1],
+            "x": home_xyz[0],
+            "y": home_xyz[1],
+            "z": home_gz,
+            "ground_z": home_gz,
+        },
         "energy_profile": {"b_max": b_max, "b_init": b_init},
         "waypoints": waypoints,
+        "flight_path": prof["flight_path"],
         "raw_items": raw_items,
-        "known_nodes": KNOWN_NODES,
+        "known_nodes": _enrich_nodes_with_terrain(
+            KNOWN_NODES, terrain, already_terrain_aware=False, buildings=buildings
+        ),
     }
 
 
@@ -521,11 +1045,13 @@ class MavlinkBridge:
         dt = 0.0 if self._last_energy_ts is None else max(0.0, min(1.0, now - self._last_energy_ts))
         self._last_energy_ts = now
 
-        # 1. Şarj istasyonu üzerinde alçak irtifada mı kontrol et (CS1 / CS2)
+        # 1. Şarj istasyonu üzerinde alçak irtifada mı kontrol et (CS1 / CS2 — terrainZ'ye göre)
+        terrain = _get_terrain()
         near_charger = ""
         for key, node in KNOWN_NODES.items():
             if node["type"] == "charger":
-                if math.hypot(x - node["x"], y - node["y"]) <= 18.0 and z_clamped <= 3.5:
+                pad_z = get_terrain_elevation(node["x"], node["y"], terrain)
+                if math.hypot(x - node["x"], y - node["y"]) <= 18.0 and (z_clamped - pad_z) <= 3.0:
                     near_charger = key
                     break
 
@@ -844,6 +1370,7 @@ def create_random_mission(req: RandomMissionRequest) -> Dict[str, Any]:
 
     campus = load_campus_map(MISSIONS_DIR / "ieu_campus_3d.osm")
     buildings = campus.get("buildings", [])
+    terrain = campus.get("terrain") or _get_terrain()
 
     seed = req.seed if req.seed is not None else (secrets.randbelow(999_999) + 1)
     num_targets = req.num_targets if req.num_targets is not None else (4 + secrets.randbelow(4))  # 4..7
@@ -851,7 +1378,8 @@ def create_random_mission(req: RandomMissionRequest) -> Dict[str, Any]:
     b_max = req.b_max if req.b_max is not None else float(65 + secrets.randbelow(36))  # 65..100
 
     rng = np.random.default_rng(seed)
-    depot = (0.0, 0.0, 0.0)
+    depot_gz = get_terrain_elevation(0.0, 0.0, terrain)
+    depot = (0.0, 0.0, depot_gz)
     placed_xy: List[Tuple[float, float]] = [(0.0, 0.0)]
 
     def sample_open_ground(x_range: Tuple[float, float], y_range: Tuple[float, float], min_dist: float = 70.0) -> Tuple[float, float]:
@@ -883,26 +1411,60 @@ def create_random_mission(req: RandomMissionRequest) -> Dict[str, Any]:
 
     charging_stations: Dict[str, Tuple[float, float, float]] = {}
     for i in range(1, num_chargers + 1):
-        cx, cy = sample_open_ground((70.0, 480.0), (70.0, 480.0), min_dist=80.0)
-        charging_stations[f"CS{i}"] = (cx, cy, 0.0)
+        cx, cy = sample_open_ground((40.0, 500.0), (-120.0, 500.0), min_dist=80.0)
+        cz = get_terrain_elevation(cx, cy, terrain)
+        charging_stations[f"CS{i}"] = (cx, cy, cz)
 
     safe_landing_zones: Dict[str, Tuple[float, float, float]] = {}
     for i in range(1, 3):
-        sx, sy = sample_open_ground((60.0, 500.0), (60.0, 500.0), min_dist=65.0)
-        safe_landing_zones[f"SL{i}"] = (sx, sy, 0.0)
+        sx, sy = sample_open_ground((40.0, 520.0), (-120.0, 520.0), min_dist=65.0)
+        sz = get_terrain_elevation(sx, sy, terrain)
+        safe_landing_zones[f"SL{i}"] = (sx, sy, sz)
+
+    # Rastgele hedefleri mümkün olduğunca gerçek OSM binalarının çatı merkezlerine yerleştir
+    candidate_buildings = [
+        b for b in buildings
+        if "roof_z" in b
+        and 40.0 <= float(b.get("cx", -999)) <= 540.0
+        and -130.0 <= float(b.get("cy", -999)) <= 540.0
+        and (b["bbox"][2] - b["bbox"][0]) >= 8.0
+        and (b["bbox"][3] - b["bbox"][1]) >= 8.0
+    ]
+    rng.shuffle(candidate_buildings)
 
     targets: Dict[str, Tuple[float, float, float]] = {}
     for i in range(1, num_targets + 1):
-        tx, ty = sample_aerial_xy((60.0, 530.0), (60.0, 530.0), min_dist=70.0)
+        picked = None
+        for b in candidate_buildings:
+            cx, cy = _building_center_xy(b)
+            if all(math.hypot(cx - px, cy - py) >= 75.0 for px, py in placed_xy):
+                placed_xy.append((cx, cy))
+                picked = (cx, cy, round(float(b["roof_z"]), 2))
+                break
+        if picked is not None:
+            targets[f"T{i}"] = picked
+            continue
+
+        tx, ty = sample_aerial_xy((40.0, 540.0), (-130.0, 540.0), min_dist=70.0)
+        gz = get_terrain_elevation(tx, ty, terrain)
+        bld = find_building_under(tx, ty, buildings, snap_margin=ROOF_SNAP_MARGIN_M)
         b_h = max_building_height_near(tx, ty, buildings, margin=12.0)
-        min_z = max(30.0, b_h + 13.0)
-        max_z = max(min_z + 25.0, 95.0)
-        tz = round(float(rng.uniform(min_z, max_z)), 1)
-        targets[f"T{i}"] = (tx, ty, tz)
+        if bld is not None and "roof_z" in bld:
+            cx, cy = _building_center_xy(bld)
+            targets[f"T{i}"] = (cx, cy, round(float(bld["roof_z"]), 2))
+        else:
+            min_agl = max(28.0, b_h + 13.0)
+            max_agl = max(min_agl + 25.0, 90.0)
+            agl = round(float(rng.uniform(min_agl, max_agl)), 1)
+            tz = round(gz + agl, 1)
+            targets[f"T{i}"] = (tx, ty, tz)
 
     # Başlangıç bataryası: gerçek dünya tırmanış payıyla anlamlı aralık (%42 - %100)
     b_init = round(float(rng.uniform(0.42 * b_max, 1.00 * b_max)), 1)
 
+    # NOT: MILP 3D enerji modeli (uav_bc_tsp_3d) hedeflerin z'sini mutlak kot olarak kullanır;
+    # gerçek Balçova DEM kotları ile (depot=0, hedefler ~ -20..-50) tutarlı kalsın diye
+    # hedef kotlarını gerçek z olarak veriyoruz. Tırmanma payı zaten z farkından gelir.
     res = solve_3d_uav_routing(
         start_coord=depot,
         depot_coord=depot,
@@ -916,26 +1478,34 @@ def create_random_mission(req: RandomMissionRequest) -> Dict[str, Any]:
     if res.get("status") != "Optimal" or not res.get("route"):
         raise HTTPException(status_code=500, detail="Rastgele senaryo için optimal rota bulunamadı.")
 
-    plan = build_qgc_plan(res, safe_landing_zones=safe_landing_zones)
+    plan = build_qgc_plan(res, safe_landing_zones=safe_landing_zones, terrain_aware=True)
     out_path = MISSIONS_DIR / "random_scenario.plan"
     export_plan_file(plan, str(out_path))
 
     custom_nodes: Dict[str, Dict[str, Any]] = {
-        "DEPOT": {"x": 0.0, "y": 0.0, "z": 0.0, "type": "depot", "label": "DEPOT (Home)"},
+        "DEPOT": {"x": 0.0, "y": 0.0, "z": depot_gz, "type": "depot", "label": "DEPOT (Home)"},
     }
     for k, (x, y, z) in targets.items():
-        custom_nodes[k] = {"x": x, "y": y, "z": z, "type": "target", "label": f"Target {k} ({z:.0f}m)"}
+        gz = get_terrain_elevation(x, y, terrain)
+        custom_nodes[k] = {
+            "x": x,
+            "y": y,
+            "z": round(z, 2),
+            "type": "target",
+            "label": f"Hedef {k} ({z:.0f}m)",
+        }
     for k, (x, y, z) in charging_stations.items():
-        custom_nodes[k] = {"x": x, "y": y, "z": z, "type": "charger", "label": f"Charger {k}"}
+        custom_nodes[k] = {"x": x, "y": y, "z": z, "type": "charger", "label": f"Şarj Noktası {k}"}
     for k, (x, y, z) in safe_landing_zones.items():
-        custom_nodes[k] = {"x": x, "y": y, "z": z, "type": "safe_land", "label": f"Safe Land {k}"}
+        custom_nodes[k] = {"x": x, "y": y, "z": z, "type": "safe_land", "label": f"Acil İniş {k}"}
 
     parsed = _attach_naive_comparison(
         parse_qgc_plan_file(
             out_path,
             custom_nodes=custom_nodes,
             energy_override=(b_max, b_init),
-        )
+        ),
+        known_map=custom_nodes,
     )
     parsed.pop("raw_items", None)
     parsed["random_meta"] = {
