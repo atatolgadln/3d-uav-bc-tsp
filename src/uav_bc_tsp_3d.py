@@ -39,6 +39,17 @@ def compute_3d_energy(
     return round(alpha_xy * d_xy + alpha_up * climb + alpha_down * descent, 4)
 
 
+# Varsayılan hedef paket ağırlıkları (kg) ve yük enerji katsayısı (birim enerji / kg)
+DEFAULT_TARGET_WEIGHTS: Dict[str, float] = {
+    "T1": 0.5,
+    "T2": 1.0,
+    "T3": 1.2,
+    "T4": 0.4,
+    "T5": 0.9,
+}
+DEFAULT_PAYLOAD_FACTOR: float = 0.10  # Her 1 kg yük için baz enerjide +%10 artış
+
+
 # =============================================================================
 # 2. 3D BC-TSP MILP Modeli (PuLP)
 # =============================================================================
@@ -56,6 +67,8 @@ def solve_3d_uav_routing(
     p_miss: float = 10_000.0,
     p_charge: float = 5.0,
     time_limit: Optional[float] = None,
+    target_weights: Optional[Dict[str, float]] = None,
+    payload_factor: float = DEFAULT_PAYLOAD_FACTOR,
 ) -> Dict:
     """
     3D Batarya Kısıtlı İHA Rota Optimizasyonu (MILP).
@@ -120,10 +133,18 @@ def solve_3d_uav_routing(
             if R_parent[r] != R_parent[r2]:
                 arcs.append((r, r2))
 
-    # 3D Enerji matrisi
+    # 3D Enerji matrisi (boş drone baz enerjisi)
     e: Dict[Tuple[str, str], float] = {
         (i, j): compute_3d_energy(coords[i], coords[j]) for (i, j) in arcs
     }
+
+    # Paket ağırlıkları (kg)
+    q: Dict[str, float] = {
+        i: max(0.0, float(target_weights.get(i, 0.0))) if target_weights else 0.0
+        for i in T
+    }
+    w_max = sum(q.values())
+    has_payload = w_max > 1e-9 and payload_factor > 1e-9
 
     # -------------------------------------------------------------------------
     # MILP Modeli
@@ -134,6 +155,13 @@ def solve_3d_uav_routing(
     x = pulp.LpVariable.dicts("x", arcs, cat="Binary")
     v = pulp.LpVariable.dicts("v", T, cat="Binary")
     w = pulp.LpVariable.dicts("w", R, cat="Binary")
+
+    # f[i, j]: (i, j) yayında taşınan toplam kargo ağırlığı (kg) - lineer akış değişkeni
+    f = (
+        pulp.LpVariable.dicts("f", arcs, lowBound=0.0, upBound=w_max, cat="Continuous")
+        if has_payload
+        else None
+    )
 
     # b[i]: i düğümüne VARILDIĞINDA kalan batarya
     b = {
@@ -151,9 +179,15 @@ def solve_3d_uav_routing(
     u = pulp.LpVariable.dicts("u", V_int, lowBound=1, upBound=n_int, cat="Continuous")
 
     # -------------------------------------------------------------------------
-    # Amaç Fonksiyonu (Hiyerarşik Güvenlik + Enerji Minimizasyonu)
+    # Amaç Fonksiyonu (Hiyerarşik Güvenlik + Yüke Bağlı Enerji Minimizasyonu)
     # -------------------------------------------------------------------------
-    total_energy = pulp.lpSum(e[i, j] * x[i, j] for (i, j) in arcs)
+    if has_payload:
+        total_energy = pulp.lpSum(
+            e[i, j] * x[i, j] + payload_factor * e[i, j] * f[i, j]
+            for (i, j) in arcs
+        )
+    else:
+        total_energy = pulp.lpSum(e[i, j] * x[i, j] for (i, j) in arcs)
     charge_penalty = p_charge * pulp.lpSum(w[r] for r in R)
     missed_targets = p_miss * pulp.lpSum(1 - v[i] for i in T)
     emerg_landing = p_emerg * pulp.lpSum(
@@ -199,29 +233,39 @@ def solve_3d_uav_routing(
             f"C4_Out_{r}",
         )
 
-    # (C5) Başlangıç ve Hedeflerden çıkışta tam batarya takibi (b_j = b_i - e_ij)
+    # (C5) Başlangıç ve Hedeflerden çıkışta tam batarya takibi (b_j = b_i - E_ij)
     for (i, j) in arcs:
         if i == START or i in T:
-            M_ij = b_max + e[i, j]
+            if has_payload:
+                leg_e = e[i, j] + payload_factor * e[i, j] * f[i, j]
+                M_ij = b_max + e[i, j] * (1.0 + payload_factor * w_max)
+            else:
+                leg_e = e[i, j]
+                M_ij = b_max + e[i, j]
             prob += (
-                b[j] <= b[i] - e[i, j] + M_ij * (1 - x[i, j]),
+                b[j] <= b[i] - leg_e + M_ij * (1 - x[i, j]),
                 f"C5a_Batt_UB_{i}_{j}",
             )
             prob += (
-                b[j] >= b[i] - e[i, j] - M_ij * (1 - x[i, j]),
+                b[j] >= b[i] - leg_e - M_ij * (1 - x[i, j]),
                 f"C5b_Batt_LB_{i}_{j}",
             )
 
-    # (C6) Şarj istasyonundan çıkışta batarya tam dolur (b_j = B_max - e_rj)
+    # (C6) Şarj istasyonundan çıkışta batarya tam dolur (b_j = B_max - E_rj)
     for (r, j) in arcs:
         if r in R:
-            M_rj = b_max + e[r, j]
+            if has_payload:
+                leg_e = e[r, j] + payload_factor * e[r, j] * f[r, j]
+                M_rj = b_max + e[r, j] * (1.0 + payload_factor * w_max)
+            else:
+                leg_e = e[r, j]
+                M_rj = b_max + e[r, j]
             prob += (
-                b[j] <= b_max - e[r, j] + M_rj * (1 - x[r, j]),
+                b[j] <= b_max - leg_e + M_rj * (1 - x[r, j]),
                 f"C6a_Recharge_UB_{r}_{j}",
             )
             prob += (
-                b[j] >= b_max - e[r, j] - M_rj * (1 - x[r, j]),
+                b[j] >= b_max - leg_e - M_rj * (1 - x[r, j]),
                 f"C6b_Recharge_LB_{r}_{j}",
             )
 
@@ -232,6 +276,42 @@ def solve_3d_uav_routing(
                 u[j] >= u[i] + 1 - n_int * (1 - x[i, j]),
                 f"C7_MTZ_{i}_{j}",
             )
+
+    # (C8-C12) Kargo Ağırlığı Akış Kısıtları (Payload Flow Conservation)
+    if has_payload:
+        # (C8) Kullanılmayan yayda yük akışı 0
+        for (i, j) in arcs:
+            prob += (
+                f[i, j] <= w_max * x[i, j],
+                f"C8_PayloadCap_{i}_{j}",
+            )
+        # (C9) Kalkışta yalnızca ziyaret edilecek hedeflerin toplam yükü taşınır
+        prob += (
+            pulp.lpSum(f[START, j] for j in V_int + V_end if (START, j) in f)
+            == pulp.lpSum(q[i] * v[i] for i in T),
+            "C9_PayloadStart",
+        )
+        # (C10) Her hedef teslimatında yük q_i kadar hafifler
+        for i in T:
+            prob += (
+                pulp.lpSum(f[j, i] for (j, k) in arcs if k == i)
+                - pulp.lpSum(f[i, j] for (k, j) in arcs if k == i)
+                == q[i] * v[i],
+                f"C10_PayloadDrop_{i}",
+            )
+        # (C11) Şarj istasyonunda yük değişmez
+        for r in R:
+            prob += (
+                pulp.lpSum(f[j, r] for (j, k) in arcs if k == r)
+                - pulp.lpSum(f[r, j] for (k, j) in arcs if k == r)
+                == 0.0,
+                f"C11_PayloadCharger_{r}",
+            )
+        # (C12) Bitiş düğümünde (depo veya acil iniş) kalan yük 0
+        prob += (
+            pulp.lpSum(f[i, j] for (i, j) in arcs if j in V_end) == 0.0,
+            "C12_PayloadEnd",
+        )
 
     # -------------------------------------------------------------------------
     # Çözüm (CBC Solver)
@@ -270,12 +350,16 @@ def solve_3d_uav_routing(
     total_e = 0.0
     for idx in range(len(route) - 1):
         a, c = route[idx], route[idx + 1]
-        leg_e = e[a, c]
+        carried_kg = round(pulp.value(f[a, c]), 3) if has_payload else 0.0
+        leg_e = round(e[a, c] * (1.0 + payload_factor * carried_kg), 4) if has_payload else e[a, c]
         total_e += leg_e
         steps.append({
             "from": a,
             "to": c,
-            "energy": leg_e,
+            "base_energy": e[a, c],
+            "payload_kg": carried_kg,
+            "delivered_kg": round(q[c], 3) if c in T else 0.0,
+            "energy": round(leg_e, 2),
             "arrival_battery": round(pulp.value(b[c]), 2),
             "recharged": c in R,
         })
@@ -286,6 +370,9 @@ def solve_3d_uav_routing(
         "route": route,
         "steps": steps,
         "total_energy": round(total_e, 2),
+        "initial_payload_kg": round(sum(q[i] for i in visited_targets), 3) if has_payload else 0.0,
+        "payload_factor": payload_factor if has_payload else 0.0,
+        "target_weights": q,
         "visited_targets": visited_targets,
         "total_targets": len(T),
         "used_chargers": used_chargers,
@@ -306,11 +393,17 @@ def print_result(title: str, res: Dict) -> None:
     print(f"Toplam Enerji: {res['total_energy']} birim")
     print(f"Hedefler     : {len(res['visited_targets'])}/{res['total_targets']} ({res['visited_targets']})")
     print(f"Şarj Kullanım: {res['used_chargers'] if res['used_chargers'] else 'Yok'}")
+    if res.get("initial_payload_kg", 0.0) > 0:
+        print(f"Başlangıç Yük: {res['initial_payload_kg']:.2f} kg (beta={res['payload_factor']:.2f}/kg)")
     print("\nAdım Adım Uçuş:")
     for s in res["steps"]:
         extra = " [ŞARJ -> 100%]" if s["recharged"] else ""
+        if s.get("delivered_kg", 0.0) > 0:
+            extra += f" [TESLİM: -{s['delivered_kg']:.2f}kg]"
+        payload_str = f"Yük: {s.get('payload_kg', 0.0):4.2f}kg | " if res.get("initial_payload_kg", 0.0) > 0 else ""
         print(
             f"  {s['from']:10s} -> {s['to']:10s} | "
+            f"{payload_str}"
             f"Tüketim: {s['energy']:6.2f} | "
             f"Varış Bataryası: {s['arrival_battery']:6.2f}{extra}"
         )
@@ -353,8 +446,9 @@ if __name__ == "__main__":
         safe_zones=safe_landing_zones,
         b_max=150.0,
         b_min=5.0,
+        target_weights=DEFAULT_TARGET_WEIGHTS,
     )
-    print_result("1) Yeterli Batarya (B_max = 150) - Şarjsız Tam Tur", res1)
+    print_result("1) Yeterli Batarya (B_max = 150) - Şarjsız Tam Tur (Yüklü)", res1)
 
     # Senaryo 2: Orta batarya (ara şarj istasyonu kullanarak tüm hedefleri tamamlar)
     res2 = solve_3d_uav_routing(
@@ -365,8 +459,9 @@ if __name__ == "__main__":
         safe_zones=safe_landing_zones,
         b_max=65.0,
         b_min=5.0,
+        target_weights=DEFAULT_TARGET_WEIGHTS,
     )
-    print_result("2) Sınırlı Batarya (B_max = 65) - Ara Şarj ile Tam Tur", res2)
+    print_result("2) Sınırlı Batarya (B_max = 65) - Ara Şarj ile Tam Tur (Yüklü)", res2)
 
     # Senaryo 3: Çok düşük batarya (bazı hedeflere gidemiyor -> kalkışa döner)
     res3 = solve_3d_uav_routing(
@@ -377,8 +472,9 @@ if __name__ == "__main__":
         safe_zones=safe_landing_zones,
         b_max=35.0,
         b_min=5.0,
+        target_weights=DEFAULT_TARGET_WEIGHTS,
     )
-    print_result("3) Çok Düşük Batarya (B_max = 35) - Kısmi Görev + Depoya Dönüş", res3)
+    print_result("3) Çok Düşük Batarya (B_max = 35) - Kısmi Görev + Depoya Dönüş (Yüklü)", res3)
 
     # Senaryo 4: Uçuş ortası kritik batarya (ne hedefe, ne şarja, ne depoya yetişebilir -> Güvenli İniş)
     res4 = solve_3d_uav_routing(
@@ -390,5 +486,6 @@ if __name__ == "__main__":
         b_max=65.0,
         b_init=12.0,  # Depoya ve şarja yetmiyor ama SL2'ye yetiyor
         b_min=2.0,
+        target_weights=DEFAULT_TARGET_WEIGHTS,
     )
-    print_result("4) Uçuş Ortası Kritik Batarya (B_init = 12) - Güvenli İniş", res4)
+    print_result("4) Uçuş Ortası Kritik Batarya (B_init = 12) - Güvenli İniş (Yüklü)", res4)

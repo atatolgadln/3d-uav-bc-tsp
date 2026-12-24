@@ -1430,6 +1430,7 @@ const mObsDist = document.getElementById("m-obs-dist");
 const mObsAvoided = document.getElementById("m-obs-avoided");
 const mObsColl = document.getElementById("m-obs-coll");
 const mRightEng = document.getElementById("m-right-eng");
+const mRightPayload = document.getElementById("m-right-payload");
 const mESave = document.getElementById("m-e-save");
 
 // Sol Optimal Panel Elemanları
@@ -1447,6 +1448,7 @@ const optObsDist = document.getElementById("opt-obs-dist");
 const optObsAvoided = document.getElementById("opt-obs-avoided");
 const optObsColl = document.getElementById("opt-obs-coll");
 const optEng = document.getElementById("opt-eng");
+const optPayload = document.getElementById("opt-payload");
 const optXyz = document.getElementById("opt-xyz");
 const optTerrain = document.getElementById("opt-terrain");
 
@@ -1512,6 +1514,15 @@ function updateHud() {
     optObsColl.textContent = String(flightEngine.collisionCount);
     optObsColl.style.color = flightEngine.collisionCount > 0 ? "#ef4444" : "#22c55e";
     optEng.textContent = `${flightEngine.actualEnergyUsed.toFixed(1)} u`;
+    if (optPayload) {
+      const curKg = flightEngine.currentPayloadKg || 0;
+      const initKg = flightEngine.initialPayloadKg || 0;
+      const drawPct = Math.round(curKg * 10);
+      optPayload.textContent = initKg > 0
+        ? `${curKg.toFixed(2)} / ${initKg.toFixed(2)} kg${drawPct > 0 ? ` (+${drawPct}%)` : " (Empty)"}`
+        : "0.00 kg";
+      optPayload.style.color = curKg <= 0.01 ? "#4ade80" : curKg > initKg * 0.6 ? "#fbbf24" : "#38bdf8";
+    }
     optXyz.textContent = `X: ${droneState.x.toFixed(1)}m  Y: ${droneState.y.toFixed(1)}m  Z: ${droneState.z.toFixed(1)}m`;
     const optGz = sampleTerrainZ(droneState.x, droneState.y);
     const originAmsl = campusMapData?.terrain?.origin_amsl ?? 72.1;
@@ -1600,6 +1611,15 @@ function updateHud() {
   if (mRightEng) {
     mRightEng.textContent = `${rightEng.actualEnergyUsed.toFixed(1)} u`;
     mRightEng.style.color = rightShowsNaive ? "#fda4af" : "#2dd4bf";
+  }
+  if (mRightPayload) {
+    const curKg = rightEng.currentPayloadKg || 0;
+    const initKg = rightEng.initialPayloadKg || 0;
+    const drawPct = Math.round(curKg * 10);
+    mRightPayload.textContent = initKg > 0
+      ? `${curKg.toFixed(2)} / ${initKg.toFixed(2)} kg${drawPct > 0 ? ` (+${drawPct}%)` : " (Empty)"}`
+      : "0.00 kg";
+    mRightPayload.style.color = curKg <= 0.01 ? "#4ade80" : curKg > initKg * 0.6 ? "#fbbf24" : "#38bdf8";
   }
 
   const cmp = currentMission?.comparison;

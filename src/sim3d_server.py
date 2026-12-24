@@ -1505,6 +1505,12 @@ def create_random_mission(req: RandomMissionRequest) -> Dict[str, Any]:
     # NOT: MILP 3D enerji modeli (uav_bc_tsp_3d) hedeflerin z'sini mutlak kot olarak kullanır;
     # gerçek Balçova DEM kotları ile (depot=0, hedefler ~ -20..-50) tutarlı kalsın diye
     # hedef kotlarını gerçek z olarak veriyoruz. Tırmanma payı zaten z farkından gelir.
+    # Deterministik paket ağırlıkları (Optimal ve Naive her 2 drone için birebir aynı)
+    weight_pool = [0.5, 1.0, 1.2, 0.4, 0.9, 0.7, 1.1, 0.6]
+    target_weights = {
+        t_name: weight_pool[idx % len(weight_pool)]
+        for idx, t_name in enumerate(targets.keys())
+    }
     res = solve_3d_uav_routing(
         start_coord=depot,
         depot_coord=depot,
@@ -1514,6 +1520,7 @@ def create_random_mission(req: RandomMissionRequest) -> Dict[str, Any]:
         b_max=b_max,
         b_init=b_init,
         b_min=12.0,  # Gerçek dünya bina tırmanışı & rüzgar güvenlik rezervi
+        target_weights=target_weights,
     )
     if res.get("status") != "Optimal" or not res.get("route"):
         raise HTTPException(status_code=500, detail="Rastgele senaryo için optimal rota bulunamadı.")

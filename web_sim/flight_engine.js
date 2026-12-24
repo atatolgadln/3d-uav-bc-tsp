@@ -12,6 +12,30 @@
 const ALPHA_XY = 0.05;
 const ALPHA_UP = 0.15;
 const ALPHA_DOWN = 0.03;
+const PAYLOAD_FACTOR = 0.10; // Her 1 kg kargo için +%10 enerji tüketimi (uav_bc_tsp_3d.py ile birebir aynı)
+const DEFAULT_TARGET_WEIGHTS = {
+  T1: 0.5,
+  T2: 1.0,
+  T3: 1.2,
+  T4: 0.4,
+  T5: 0.9,
+};
+
+function getWaypointPayloadKg(wp) {
+  if (!wp || wp.node_type !== "target") return 0.0;
+  if (typeof wp.payload_kg === "number" && wp.payload_kg >= 0) return wp.payload_kg;
+  const label = String(wp.label || "");
+  const match = label.match(/\b(T\d+)\b/i);
+  if (match) {
+    const key = match[1].toUpperCase();
+    if (key in DEFAULT_TARGET_WEIGHTS) return DEFAULT_TARGET_WEIGHTS[key];
+    // Rastgele senaryolardaki T6+ hedefler için deterministik ağırlık (her iki drone için aynı)
+    const idx = parseInt(key.slice(1), 10) || 1;
+    const pool = [0.5, 1.0, 1.2, 0.4, 0.9, 0.7, 1.1, 0.6];
+    return pool[(idx - 1) % pool.length];
+  }
+  return 0.8;
+}
 
 const CELL_SIZE = 45.0;
 const HORIZ_MARGIN = 6.5;   // Binalardan yatay güvenlik tamponu (m)
@@ -308,6 +332,8 @@ export class RealWorldFlightEngine {
     this.collisionCount = 0;
     this.actualEnergyUsed = 0;
     this.distanceFlown = 0;
+    this.initialPayloadKg = 0;
+    this.currentPayloadKg = 0;
     this.failsafeActive = false;
     this.failsafeTarget = null;
     this.batteryDepleted = false;
@@ -317,7 +343,22 @@ export class RealWorldFlightEngine {
 
     const home = mission?.home || { x: 0, y: 0, z: 0, lat: 38.3887, lon: 27.0449 };
     const profile = mission?.energy_profile || { b_max: 65, b_init: 65 };
-    this.plannedEnergy = this._estimatePlannedEnergy(mission?.waypoints || []);
+    const wps = mission?.waypoints || [];
+    // Her iki drone (Optimal & Naive) aynı hedef paket ağırlıklarıyla kalkar
+    let totalPayload = 0;
+    const seenTargets = new Set();
+    for (const wp of wps) {
+      if (wp.node_type === "target") {
+        const key = wp.label || `WP${wp.seq}`;
+        if (!seenTargets.has(key)) {
+          seenTargets.add(key);
+          totalPayload += getWaypointPayloadKg(wp);
+        }
+      }
+    }
+    this.initialPayloadKg = Math.round(totalPayload * 100) / 100;
+    this.currentPayloadKg = this.initialPayloadKg;
+    this.plannedEnergy = this._estimatePlannedEnergy(wps);
     const startGz = this.getTerrainZ(home.x, home.y);
 
     droneState.x = home.x;
@@ -338,18 +379,25 @@ export class RealWorldFlightEngine {
     droneState.energyLeft = profile.b_init;
     droneState.battery = Math.round((100 * profile.b_init) / profile.b_max);
     droneState.voltage = 14.0 + (profile.b_init / profile.b_max) * 2.8;
+    droneState.payloadKg = this.currentPayloadKg;
+    droneState.initialPayloadKg = this.initialPayloadKg;
     droneState.charging = false;
     droneState.chargingStation = "";
   }
 
   _estimatePlannedEnergy(wps) {
     let total = 0;
+    let carried = this.initialPayloadKg;
     for (let i = 1; i < wps.length; i++) {
       const a = wps[i - 1];
       const b = wps[i];
       const dxy = Math.hypot(b.x - a.x, b.y - a.y);
       const dz = this._wpZ(b) - this._wpZ(a);
-      total += ALPHA_XY * dxy + ALPHA_UP * Math.max(0, dz) + ALPHA_DOWN * Math.max(0, -dz);
+      const base = ALPHA_XY * dxy + ALPHA_UP * Math.max(0, dz) + ALPHA_DOWN * Math.max(0, -dz);
+      total += base * (1.0 + PAYLOAD_FACTOR * carried);
+      if (b.node_type === "target") {
+        carried = Math.max(0, carried - getWaypointPayloadKg(b));
+      }
     }
     return total;
   }
@@ -440,20 +488,45 @@ export class RealWorldFlightEngine {
     }
   }
 
-  _findNearestSafePad(x, y, knownNodes) {
-    let best = null;
-    let bestDist = Infinity;
+  _estimateEnergyTo(fromX, fromY, fromZ, toX, toY, toZ, safetyFactor = 1.22) {
+    const dxy = Math.hypot(toX - fromX, toY - fromY);
+    const dz = toZ - fromZ;
+    const base = ALPHA_XY * dxy + ALPHA_UP * Math.max(0, dz) + ALPHA_DOWN * Math.max(0, -dz);
+    const payloadMult = 1.0 + PAYLOAD_FACTOR * (this.currentPayloadKg || 0);
+    return base * payloadMult * safetyFactor + 1.5;
+  }
+
+  _findBestFailsafePad(x, y, z, energyLeft, knownNodes, excludeDepot = false) {
+    let bestReachableCharger = null;
+    let bestChargerDist = Infinity;
+    let bestFallback = null;
+    let bestFallbackDist = Infinity;
+
     const entries = Object.entries(knownNodes || {});
     for (let i = 0; i < entries.length; i++) {
       const [key, n] = entries[i];
       if (n.type !== "charger" && n.type !== "safe_land" && n.type !== "depot") continue;
+      if (excludeDepot && n.type === "depot") continue;
+
+      const gz = this.getTerrainZ(n.x, n.y);
       const d = Math.hypot(n.x - x, n.y - y);
-      if (d < bestDist) {
-        bestDist = d;
-        best = { key, x: n.x, y: n.y, z: this.getTerrainZ(n.x, n.y), type: n.type, label: n.label || key };
+      const padObj = { key, x: n.x, y: n.y, z: gz, type: n.type, label: n.label || key };
+
+      if (n.type === "charger") {
+        const est = this._estimateEnergyTo(x, y, z, n.x, n.y, gz, 1.15);
+        if (est <= energyLeft && d < bestChargerDist) {
+          bestChargerDist = d;
+          bestReachableCharger = padObj;
+        }
+      }
+
+      if (d < bestFallbackDist) {
+        bestFallbackDist = d;
+        bestFallback = padObj;
       }
     }
-    return best;
+
+    return bestReachableCharger || bestFallback;
   }
 
   _getRoofFloorAt(x, y, margin = HORIZ_MARGIN) {
@@ -531,17 +604,44 @@ export class RealWorldFlightEngine {
       return;
     }
 
-    // Kritik batarya failsafe kontrolü (%12 altı -> en yakın şarj/güvenli iniş alanına yönlen)
+    // Kritik batarya failsafe kontrolü:
+    // - Mevcut hedefe (Depot/RTL dahil!) kalan enerji yetmeyecekse veya batarya <= %12 ise
+    //   en yakın ulaşılabilir şarj istasyonuna (CS) yönlen; şarj olunca kaldığı yerden devam eder.
     const batRatio = droneState.energyMax > 0 ? droneState.energyLeft / droneState.energyMax : 1.0;
     const curWp = this.wpIndex < wps.length ? wps[this.wpIndex] : null;
-    const alreadyHeadingToPad =
-      curWp && (curWp.node_type === "charger" || curWp.node_type === "safe_land" || curWp.cmd === 21 || curWp.cmd === 20);
+    const headingToChargerOrSafe =
+      curWp && (curWp.node_type === "charger" || curWp.node_type === "safe_land" || curWp.cmd === 21);
+    const headingToDepot = curWp && (curWp.cmd === 20 || curWp.node_type === "depot");
     const currentAgl = droneState.z - this.getTerrainZ(droneState.x, droneState.y);
-    if (!this.failsafeActive && !droneState.charging && batRatio <= 0.12 && !alreadyHeadingToPad && currentAgl > 2.0) {
-      const pad = this._findNearestSafePad(droneState.x, droneState.y, mission?.known_nodes);
-      if (pad) {
-        this.failsafeActive = true;
-        this.failsafeTarget = pad;
+
+    if (!this.failsafeActive && !droneState.charging && curWp && !headingToChargerOrSafe && currentAgl > 2.0) {
+      const needToCurWp = this._estimateEnergyTo(
+        droneState.x,
+        droneState.y,
+        droneState.z,
+        curWp.x,
+        curWp.y,
+        this._wpZ(curWp),
+        1.22
+      );
+      const cantReachCurWp = droneState.energyLeft < needToCurWp;
+      if (cantReachCurWp || (!headingToDepot && batRatio <= 0.12)) {
+        const pad = this._findBestFailsafePad(
+          droneState.x,
+          droneState.y,
+          droneState.z,
+          droneState.energyLeft,
+          mission?.known_nodes,
+          headingToDepot
+        );
+        if (pad) {
+          const distCurWp = Math.hypot(curWp.x - droneState.x, curWp.y - droneState.y);
+          const distPad = Math.hypot(pad.x - droneState.x, pad.y - droneState.y);
+          if (!headingToDepot || distPad < distCurWp) {
+            this.failsafeActive = true;
+            this.failsafeTarget = pad;
+          }
+        }
       }
     }
 
@@ -708,12 +808,16 @@ export class RealWorldFlightEngine {
       }
       this.isDropping = true;
       this.holdTimer = Math.max(target.hold_sec || 0, 1.4);
+      const pkgKg = getWaypointPayloadKg(target);
+      this.currentPayloadKg = Math.max(0, Math.round((this.currentPayloadKg - pkgKg) * 100) / 100);
+      droneState.payloadKg = this.currentPayloadKg;
       this.droppedTargets.push({
         x: target.x,
         y: target.y,
         z: targetSurfaceZ,
         seq: target.seq,
         label: target.label || `WP${target.seq}`,
+        payloadKg: pkgKg,
       });
       return;
     }
@@ -998,14 +1102,17 @@ export class RealWorldFlightEngine {
       : "AUTO";
     this.maneuver = maneuver;
 
-    // 8) MILP 3D Asimetrik Enerji Tüketimi
+    // 8) MILP 3D Asimetrik + Yüke Bağlı Enerji Tüketimi (paket bıraktıkça hafifler)
     const dxyStep = Math.hypot(nextX - prevX, nextY - prevY);
     const dzStep = nextZ - prevZ;
     this.distanceFlown += Math.hypot(dxyStep, dzStep);
-    const consumed = ALPHA_XY * dxyStep + ALPHA_UP * Math.max(0, dzStep) + ALPHA_DOWN * Math.max(0, -dzStep);
+    const baseConsumed = ALPHA_XY * dxyStep + ALPHA_UP * Math.max(0, dzStep) + ALPHA_DOWN * Math.max(0, -dzStep);
+    const payloadMult = 1.0 + PAYLOAD_FACTOR * (this.currentPayloadKg || 0);
+    const consumed = baseConsumed * payloadMult;
     this.actualEnergyUsed += consumed;
     droneState.energyLeft = Math.max(0, droneState.energyLeft - consumed);
     droneState.battery = Math.round((100 * droneState.energyLeft) / droneState.energyMax);
     droneState.voltage = 14.0 + (droneState.energyLeft / droneState.energyMax) * 2.8;
+    droneState.payloadKg = this.currentPayloadKg;
   }
 }

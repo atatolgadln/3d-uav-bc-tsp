@@ -55,7 +55,7 @@ Department of Mathematics,
 \keywords{Unmanned aerial vehicles, Battery-constrained TSP, Mixed-integer linear programming, Miller--Tucker--Zemlin constraints, 3D routing optimization.}
 
 \begin{abstract}
-Unmanned Aerial Vehicles (UAVs) are increasingly deployed in civil logistics, parcel delivery, and aerial surveillance, yet their operational range remains severely constrained by onboard battery capacity and altitude-dependent energy expenditure. In this project, we formulate and solve a 3D Battery-Constrained Traveling Salesman Problem (3D BC-TSP) as a Mixed-Integer Linear Program (MILP). Unlike classical planar TSP models, our formulation incorporates an asymmetric 3D energy model where climbing consumes significantly more energy than horizontal flight or descent, supports multi-visit intermediate charging stations via node cloning, and embeds a three-tier lexicographic safety fallback mechanism (full mission, partial return-to-launch, and emergency safe landing). Implemented in Python using PuLP and the CBC branch-and-cut solver, the model is validated across four operational scenarios, a battery-capacity sensitivity sweep, and scalability benchmarks for $n \in \{4,6,8,10,12\}$ targets, achieving up to $45.0\%$ energy savings over unoptimized sequential routes. Finally, the optimization engine is integrated into a real-world 3D web drone simulator built over $1{,}432$ OpenStreetMap buildings of the Izmir University of Economics campus with 6-DOF flight dynamics, autonomous 7-ray LiDAR obstacle avoidance, and QGroundControl MAVLink export.
+Unmanned Aerial Vehicles (UAVs) are increasingly deployed in civil logistics, parcel delivery, and aerial surveillance, yet their operational range remains severely constrained by onboard battery capacity, carried parcel weight, and altitude-dependent energy expenditure. In this project, we formulate and solve a 3D Battery-Constrained Traveling Salesman Problem (3D BC-TSP) as a Mixed-Integer Linear Program (MILP). Unlike classical planar TSP models, our formulation incorporates an asymmetric 3D energy model where climbing consumes significantly more energy than horizontal flight or descent, integrates linearized payload-dependent energy consumption where the UAV becomes lighter after each parcel delivery, supports multi-visit intermediate charging stations via node cloning, and embeds a three-tier lexicographic safety fallback mechanism (full mission, partial return-to-launch, and emergency safe landing). Implemented in Python using PuLP and the CBC branch-and-cut solver, the model is validated across four operational scenarios (both empty-weight and payload-coupled), a battery-capacity sensitivity sweep, and scalability benchmarks for $n \in \{4,6,8,10,12\}$ targets, achieving up to $45.0\%$ energy savings over unoptimized sequential routes. Finally, the optimization engine is integrated into a real-world 3D web drone simulator built over $1{,}432$ OpenStreetMap buildings of the Izmir University of Economics campus with 6-DOF flight dynamics, dual Optimal-vs.-Naive race mode carrying identical parcel payloads, autonomous 7-ray LiDAR obstacle avoidance, and QGroundControl MAVLink export.
 \end{abstract}
 
 \maketitle
@@ -90,32 +90,39 @@ We define the set of intermediate nodes as $V_{\mathrm{int}} = T \cup R$, the se
 
 The directed arc set $A$ consists of all valid flight transitions $(i,j)$ from $\mathrm{START}$ to $V_{\mathrm{int}} \cup V_{\mathrm{end}}$, from $T$ to $(V_{\mathrm{int}} \cup V_{\mathrm{end}}) \setminus \{i\}$, and from each charger copy $r \in R$ to $T \cup V_{\mathrm{end}}$ as well as to clones of \emph{different} physical charging stations (preventing redundant consecutive visits to the same physical station).
 
-\subsection{Asymmetric 3D Energy Consumption}
-For any directed arc $(i,j) \in A$ connecting $p_i = (x_i, y_i, z_i)$ to $p_j = (x_j, y_j, z_j)$, the horizontal Euclidean distance is $d_{ij}^{xy} = \sqrt{(x_j - x_i)^2 + (y_j - y_i)^2}$ and the altitude change is $\Delta z_{ij} = z_j - z_i$. The asymmetric 3D energy cost $e_{ij}$ is modeled as
+\subsection{Asymmetric 3D and Payload-Dependent Energy Consumption}
+For any directed arc $(i,j) \in A$ connecting $p_i = (x_i, y_i, z_i)$ to $p_j = (x_j, y_j, z_j)$, the horizontal Euclidean distance is $d_{ij}^{xy} = \sqrt{(x_j - x_i)^2 + (y_j - y_i)^2}$ and the altitude change is $\Delta z_{ij} = z_j - z_i$. The baseline (empty-UAV) asymmetric 3D energy cost $e_{ij}$ is modeled as
 \begin{equation}\label{eq:energy}
 e_{ij} = \alpha_{xy}\, d_{ij}^{xy} + \alpha_{\mathrm{up}} \max(0, \Delta z_{ij}) + \alpha_{\mathrm{down}} \max(0, -\Delta z_{ij}),
 \end{equation}
 where $\alpha_{xy} = 0.05\text{ units/m}$ is the horizontal cruise coefficient, $\alpha_{\mathrm{up}} = 0.15\text{ units/m}$ is the climbing coefficient (three times the horizontal rate), and $\alpha_{\mathrm{down}} = 0.03\text{ units/m}$ is the descent coefficient. Because $\alpha_{\mathrm{up}} > \alpha_{\mathrm{down}}$, we have $e_{ij} \neq e_{ji}$ whenever $z_i \neq z_j$.
 
+In parcel-delivery missions, each target $i \in T$ requires delivering a package of mass $q_i \ge 0$ (in kg). Carrying heavier cargo increases rotor thrust and battery draw, whereas dropping parcels sequentially lightens the UAV and reduces energy expenditure on subsequent legs. Letting $f_{ij} \ge 0$ denote the total carried payload (kg) along arc $(i,j)$, the effective arc energy is modeled linearly as
+\begin{equation}\label{eq:energy_payload}
+E_{ij}(x_{ij}, f_{ij}) = e_{ij}\, x_{ij} + \beta\, e_{ij}\, f_{ij},
+\end{equation}
+where $\beta = 0.10\text{ kg}^{-1}$ represents a $10\%$ energy increase per kilogram of carried cargo. Because $f_{ij} = 0$ whenever $x_{ij} = 0$, \eqref{eq:energy_payload} preserves exact linearity without introducing bilinear products.
+
 \section{Mathematical Formulation (3D BC-TSP MILP)}
 We formulate the 3D UAV routing problem as an exact MILP.
 
 \subsection{Decision Variables and Parameters}
-The model uses three families of binary decision variables and two families of continuous variables:
+The model uses three families of binary decision variables and three families of continuous variables:
 \begin{itemize}
 \item $x_{ij} \in \{0,1\}$ for $(i,j) \in A$: equals $1$ if the UAV traverses arc $(i,j)$, and $0$ otherwise;
 \item $v_i \in \{0,1\}$ for $i \in T$: equals $1$ if target $i$ is visited, and $0$ if skipped;
 \item $w_r \in \{0,1\}$ for $r \in R$: equals $1$ if charging station clone $r$ is utilized, and $0$ otherwise;
+\item $f_{ij} \in [0, W_{\max}]$ for $(i,j) \in A$: continuous commodity-flow variable tracking the remaining parcel payload (kg) carried on arc $(i,j)$, where $W_{\max} = \sum_{i\in T} q_i$;
 \item $b_i \in [B_{\min}, B_{\max}]$ for $i \in V$: continuous variable tracking remaining battery energy upon \emph{arrival} at node $i$, with $b_{\mathrm{START}} = B_{\mathrm{init}}$;
 \item $u_i \in [1, |V_{\mathrm{int}}|]$ for $i \in V_{\mathrm{int}}$: continuous Miller--Tucker--Zemlin (MTZ) auxiliary variable enforcing a strict visitation order.
 \end{itemize}
 
-The key operational parameters are the maximum battery capacity $B_{\max}$, initial battery level $B_{\mathrm{init}}$ (default $B_{\max}$), minimum safety reserve $B_{\min}$ (default $5.0$), and penalty weights $P_{\mathrm{emerg}} = 100{,}000$, $P_{\mathrm{miss}} = 10{,}000$, and $P_{\mathrm{charge}} = 5.0$.
+The key operational parameters are the maximum battery capacity $B_{\max}$, initial battery level $B_{\mathrm{init}}$ (default $B_{\max}$), minimum safety reserve $B_{\min}$ (default $5.0$), payload sensitivity $\beta = 0.10\text{ kg}^{-1}$, and penalty weights $P_{\mathrm{emerg}} = 100{,}000$, $P_{\mathrm{miss}} = 10{,}000$, and $P_{\mathrm{charge}} = 5.0$.
 
 \subsection{Objective Function and Hierarchical Safety Logic}
 The composite objective function minimizes total weighted cost:
 \begin{equation}\label{eq:obj}
-\min Z = \sum_{(i,j)\in A} e_{ij} x_{ij} + P_{\mathrm{charge}} \sum_{r\in R} w_r + P_{\mathrm{miss}} \sum_{i\in T} (1 - v_i) + P_{\mathrm{emerg}} \sum_{s\in E} \sum_{i:(i,s)\in A} x_{is}.
+\min Z = \sum_{(i,j)\in A} \bigl(e_{ij} x_{ij} + \beta e_{ij} f_{ij}\bigr) + P_{\mathrm{charge}} \sum_{r\in R} w_r + P_{\mathrm{miss}} \sum_{i\in T} (1 - v_i) + P_{\mathrm{emerg}} \sum_{s\in E} \sum_{i:(i,s)\in A} x_{is}.
 \end{equation}
 
 \begin{proposition}\label{prop:hierarchy}
@@ -151,23 +158,33 @@ The feasible region is defined by seven constraint groups:
 
 \noindent\textbf{(C5) Exact Battery Tracking from Start and Targets ($\forall (i,j) \in A,\ i \in \{\mathrm{START}\} \cup T$):}
 \begin{align}
-b_j &\le b_i - e_{ij} + M_{ij}(1 - x_{ij}), \label{eq:c5a} \\
-b_j &\ge b_i - e_{ij} - M_{ij}(1 - x_{ij}), \label{eq:c5b}
+b_j &\le b_i - (e_{ij} + \beta e_{ij} f_{ij}) + M_{ij}(1 - x_{ij}), \label{eq:c5a} \\
+b_j &\ge b_i - (e_{ij} + \beta e_{ij} f_{ij}) - M_{ij}(1 - x_{ij}), \label{eq:c5b}
 \end{align}
-where $M_{ij} = B_{\max} + e_{ij}$ is a tight Big-$M$ constant. Whenever $x_{ij} = 1$, \eqref{eq:c5a}--\eqref{eq:c5b} enforce the exact equality $b_j = b_i - e_{ij}$.
+where $M_{ij} = B_{\max} + e_{ij}(1 + \beta W_{\max})$ is a tight Big-$M$ constant. Whenever $x_{ij} = 1$, \eqref{eq:c5a}--\eqref{eq:c5b} enforce the exact equality $b_j = b_i - e_{ij}(1 + \beta f_{ij})$.
 
 \noindent\textbf{(C6) Full Battery Reset at Charging Stations ($\forall (r,j) \in A,\ r \in R$):}
 \begin{align}
-b_j &\le B_{\max} - e_{rj} + M_{rj}(1 - x_{rj}), \label{eq:c6a} \\
-b_j &\ge B_{\max} - e_{rj} - M_{rj}(1 - x_{rj}), \label{eq:c6b}
+b_j &\le B_{\max} - (e_{rj} + \beta e_{rj} f_{rj}) + M_{rj}(1 - x_{rj}), \label{eq:c6a} \\
+b_j &\ge B_{\max} - (e_{rj} + \beta e_{rj} f_{rj}) - M_{rj}(1 - x_{rj}), \label{eq:c6b}
 \end{align}
-where $M_{rj} = B_{\max} + e_{rj}$. Departing a charging station restores the battery to $B_{\max}$ before consuming $e_{rj}$.
+where $M_{rj} = B_{\max} + e_{rj}(1 + \beta W_{\max})$. Departing a charging station restores the battery to $B_{\max}$ before consuming $e_{rj}(1 + \beta f_{rj})$.
 
 \noindent\textbf{(C7) MTZ Subtour Elimination ($\forall (i,j) \in A,\ i,j \in V_{\mathrm{int}}$):}
 \begin{equation}\label{eq:c7}
 u_j \ge u_i + 1 - |V_{\mathrm{int}}|\,(1 - x_{ij}), \qquad 1 \le u_i \le |V_{\mathrm{int}}|.
 \end{equation}
 Extending the classical Miller--Tucker--Zemlin inequalities \cite{paper:mtz1960} to all intermediate nodes $V_{\mathrm{int}} = T \cup R$ eliminates both target-only subtours and disconnected charger-to-charger loops.
+
+\noindent\textbf{(C8) Payload Flow Conservation and Progressive Unloading:}
+\begin{align}
+0 \le f_{ij} &\le W_{\max}\, x_{ij}, \qquad \forall (i,j) \in A, \label{eq:c8a} \\
+\sum_{j:(\mathrm{START},j)\in A} f_{\mathrm{START},j} &= \sum_{i\in T} q_i v_i, \label{eq:c8b} \\
+\sum_{j:(j,i)\in A} f_{ji} - \sum_{j:(i,j)\in A} f_{ij} &= q_i v_i, \qquad \forall i \in T, \label{eq:c8c} \\
+\sum_{j:(j,r)\in A} f_{jr} - \sum_{j:(r,j)\in A} f_{rj} &= 0, \qquad \forall r \in R, \label{eq:c8d} \\
+\sum_{(i,j)\in A : j\in V_{\mathrm{end}}} f_{ij} &= 0. \label{eq:c8e}
+\end{align}
+Constraints \eqref{eq:c8a}--\eqref{eq:c8e} ensure that the UAV departs with exactly the total mass of its planned deliveries, sheds $q_i\text{ kg}$ upon visiting each target $i$, preserves its payload across charging stops, and returns empty to the terminal node.
 
 \noindent\textbf{Variable Bounds and Integrality:}
 \begin{equation}\label{eq:bounds}
@@ -197,7 +214,7 @@ Using a 3D test network with $n=5$ targets (altitudes $35\text{--}90\text{ m}$),
 \end{tabular}
 \end{table}
 
-In Scenario~1, the UAV completes the global minimum tour ($\mathrm{START} \to T_5 \to T_4 \to T_3 \to T_2 \to T_1 \to \mathrm{DEPOT\_END}$) using $97.15$ energy units without recharging. Under a tighter battery of $B_{\max}=65$ (Scenario~2), the solver automatically schedules two intermediate charges at $\mathrm{CS}_1$ and $\mathrm{CS}_2$ ($\mathrm{START} \to \mathrm{CS}_1 \to T_2 \to T_3 \to \mathrm{CS}_2 \to T_4 \to T_5 \to T_1 \to \mathrm{DEPOT\_END}$), completing all five targets for $122.88$ units while arriving back at the depot with $6.78 > B_{\min}$. When $B_{\max}=35$ (Scenario~3), full coverage becomes impossible, so the model gracefully visits $3/5$ targets via $4$ charging stops and returns safely to the depot. Finally, in Scenario~4, an airborne UAV at $(490, 420, 80\text{ m})$ with critical battery $B_{\mathrm{init}}=12$ cannot reach the depot or any charger and immediately descends to $\mathrm{SL}_2$ consuming only $3.52$ units.
+In Scenario~1, the empty-weight UAV completes the global minimum tour ($\mathrm{START} \to T_5 \to T_4 \to T_3 \to T_2 \to T_1 \to \mathrm{DEPOT\_END}$) using $97.15$ energy units without recharging. When parcel weights totaling $4.0\text{ kg}$ ($q = [0.5, 1.0, 1.2, 0.4, 0.9]\text{ kg}$, $\beta = 0.10\text{ kg}^{-1}$) are enabled, the optimal tour \emph{reverses direction} to $\mathrm{START} \to T_1 \to T_2 \to T_3 \to T_4 \to T_5 \to \mathrm{DEPOT\_END}$ ($117.36$ units): shedding the heaviest parcels ($T_2, T_3$) earlier reduces energy draw on the remaining legs and return flight ($0\text{ kg}$). Under $B_{\max}=65$ (Scenario~2), the loaded UAV completes all $5$ targets via two intermediate charges ($\mathrm{CS}_1, \mathrm{CS}_2$, $150.43$ units vs.\ $122.88$ empty). When $B_{\max}=35$ (Scenario~3), full coverage becomes infeasible, so the model gracefully visits a feasible subset ($3/5$ empty; $1/5$ loaded with $0.5\text{ kg}$ for $29.67$ units) and returns safely to the depot. Finally, in Scenario~4, an airborne UAV at $(490, 420, 80\text{ m})$ with critical battery $B_{\mathrm{init}}=12$ immediately descends to $\mathrm{SL}_2$ consuming only $3.52$ units.
 
 \subsection{Battery Capacity Sensitivity Analysis}
 To identify exact operational thresholds, we swept $B_{\max}$ from $25$ to $150$ energy units on the $n=5$ network. As shown in Figure~\ref{fig:sens_batt}, three distinct operational regimes emerge:
@@ -249,7 +266,7 @@ To validate our mathematical routes in a realistic urban airspace, we built an e
 \begin{itemize}
 \item \textbf{Real 3D Campus Environment:} From \texttt{ieu\_campus\_3d.osm} (Izmir University of Economics / Bal\c{c}ova), $1{,}432$ real 3D buildings and $206$ road segments are extracted and rendered as merged \texttt{BufferGeometry} meshes. A map-aware scenario generator automatically places charging and safe landing pads on open ground and target waypoints above building rooftops.
 \item \textbf{6-DOF Flight Physics and LiDAR Avoidance:} The UAV executes acceleration, approach braking, roll/pitch attitude dynamics, and wind turbulence while running a 7-ray forward LiDAR scanner with roof-clearance detection. When a building obstructs the MILP segment, the drone autonomously executes \texttt{CLIMB OVER} or \texttt{DODGE LEFT/RIGHT} maneuvers, achieving zero collisions.
-\item \textbf{Live Optimal vs.\ Naive Comparison and Failsafe:} Users can toggle between the MILP optimal route and the unoptimized FIFO order in real time, monitor live battery consumption, and observe active failsafe behavior ($<12\%$ triggers automatic diversion to the nearest charging or safe landing pad; $0\%$ cuts horizontal thrust and lands safely).
+\item \textbf{Live Optimal vs.\ Naive Dual Race (Identical Payloads) and Failsafe:} Both the MILP-optimal UAV and the unoptimized Naive UAV depart with identical parcel weights and shed each target's package upon delivery, dynamically reducing their battery consumption rate as they lighten. Users can race both drones simultaneously, monitor live battery and payload drain, and observe active failsafe behavior ($<12\%$ triggers automatic diversion to the nearest charging or safe landing pad; $0\%$ cuts horizontal thrust and lands safely).
 \item \textbf{QGroundControl v5 / MAVLink Support:} Optimal 3D routes are also exported to standard \texttt{.plan} and \texttt{.waypoints} formats (\texttt{qgc\_export.py}) and streamed live to QGroundControl v5 via \texttt{pymavlink}.
 \end{itemize}
 
@@ -266,20 +283,20 @@ Table~\ref{tab:coords} lists the exact 3D Cartesian coordinates (in meters) used
 \caption{3D coordinates $(x, y, z)$ in meters for the $n=5$ benchmark network.}
 \label{tab:coords}
 \small
-\begin{tabular}{llccc}
+\begin{tabular}{llcccc}
 \hline
-\textbf{Node} & \textbf{Type} & $x$ (m) & $y$ (m) & $z$ (m) \\
+\textbf{Node} & \textbf{Type} & $x$ (m) & $y$ (m) & $z$ (m) & $q_i$ (kg) \\
 \hline
-$\mathrm{DEPOT}$ & Start / Return Base & $0.0$ & $0.0$ & $0.0$ \\
-$T_1$ & Target 1 & $180.0$ & $120.0$ & $40.0$ \\
-$T_2$ & Target 2 & $420.0$ & $160.0$ & $75.0$ \\
-$T_3$ & Target 3 & $520.0$ & $450.0$ & $90.0$ \\
-$T_4$ & Target 4 & $250.0$ & $500.0$ & $60.0$ \\
-$T_5$ & Target 5 & $90.0$ & $340.0$ & $35.0$ \\
-$\mathrm{CS}_1$ & Charging Station 1 & $300.0$ & $250.0$ & $0.0$ \\
-$\mathrm{CS}_2$ & Charging Station 2 & $450.0$ & $350.0$ & $0.0$ \\
-$\mathrm{SL}_1$ & Safe Landing Zone 1 & $200.0$ & $300.0$ & $0.0$ \\
-$\mathrm{SL}_2$ & Safe Landing Zone 2 & $480.0$ & $400.0$ & $0.0$ \\
+$\mathrm{DEPOT}$ & Start / Return Base & $0.0$ & $0.0$ & $0.0$ & --- \\
+$T_1$ & Target 1 & $180.0$ & $120.0$ & $40.0$ & $0.5$ \\
+$T_2$ & Target 2 & $420.0$ & $160.0$ & $75.0$ & $1.0$ \\
+$T_3$ & Target 3 & $520.0$ & $450.0$ & $90.0$ & $1.2$ \\
+$T_4$ & Target 4 & $250.0$ & $500.0$ & $60.0$ & $0.4$ \\
+$T_5$ & Target 5 & $90.0$ & $340.0$ & $35.0$ & $0.9$ \\
+$\mathrm{CS}_1$ & Charging Station 1 & $300.0$ & $250.0$ & $0.0$ & --- \\
+$\mathrm{CS}_2$ & Charging Station 2 & $450.0$ & $350.0$ & $0.0$ & --- \\
+$\mathrm{SL}_1$ & Safe Landing Zone 1 & $200.0$ & $300.0$ & $0.0$ & --- \\
+$\mathrm{SL}_2$ & Safe Landing Zone 2 & $480.0$ & $400.0$ & $0.0$ & --- \\
 \hline
 \end{tabular}
 \end{table}
