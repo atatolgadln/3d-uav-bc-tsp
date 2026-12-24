@@ -23,12 +23,12 @@
                     0,
                     null,
                     38.3887,
-                    27.0449,
-                    20.0
+                    27.0450375,
+                    18.96
                 ],
                 "type": "SimpleItem",
                 "AMSLAltAboveTerrain": null,
-                "Altitude": 20.0,
+                "Altitude": 18.96,
                 "AltitudeMode": 1
             },
             {
@@ -41,13 +41,13 @@
                     0,
                     0,
                     null,
-                    38.3917543,
-                    27.0459315,
-                    35.0
+                    38.3898236,
+                    27.0470635,
+                    2.13
                 ],
                 "type": "SimpleItem",
                 "AMSLAltAboveTerrain": null,
-                "Altitude": 35.0,
+                "Altitude": 2.13,
                 "AltitudeMode": 1
             },
             {
@@ -60,13 +60,13 @@
                     0,
                     0,
                     null,
-                    38.3931916,
-                    27.0477652,
-                    60.0
+                    38.3902433,
+                    27.0497284,
+                    -10.46
                 ],
                 "type": "SimpleItem",
                 "AMSLAltAboveTerrain": null,
-                "Altitude": 60.0,
+                "Altitude": -10.46,
                 "AltitudeMode": 1
             },
             {
@@ -79,13 +79,13 @@
                     0,
                     0,
                     null,
-                    38.3927424,
-                    27.0508596,
-                    90.0
+                    38.3927209,
+                    27.0508688,
+                    -36.65
                 ],
                 "type": "SimpleItem",
                 "AMSLAltAboveTerrain": null,
-                "Altitude": 90.0,
+                "Altitude": -36.65,
                 "AltitudeMode": 1
             },
             {
@@ -98,13 +98,13 @@
                     0,
                     0,
                     null,
-                    38.3901373,
-                    27.0497135,
-                    75.0
+                    38.3933272,
+                    27.0477744,
+                    -36.52
                 ],
                 "type": "SimpleItem",
                 "AMSLAltAboveTerrain": null,
-                "Altitude": 75.0,
+                "Altitude": -36.52,
                 "AltitudeMode": 1
             },
             {
@@ -117,13 +117,13 @@
                     0,
                     0,
                     null,
-                    38.389778,
-                    27.0469629,
-                    40.0
+                    38.3918028,
+                    27.045967,
+                    -23.33
                 ],
                 "type": "SimpleItem",
                 "AMSLAltAboveTerrain": null,
-                "Altitude": 40.0,
+                "Altitude": -23.33,
                 "AltitudeMode": 1
             },
             {
@@ -145,22 +145,23 @@
         ],
         "plannedHomePosition": [
             38.3887,
-            27.0449,
-            55.0
+            27.0450375,
+            53.96
         ],
+        "terrainAware": true,
         "vehicleType": 2,
         "version": 2
     },
     "rallyPoints": {
         "points": [
             [
-                38.3913949,
-                27.0471922,
+                38.3913016,
+                27.0471234,
                 15.0
             ],
             [
-                38.3922933,
-                27.0504012,
+                38.3925603,
+                27.0492112,
                 15.0
             ]
         ],

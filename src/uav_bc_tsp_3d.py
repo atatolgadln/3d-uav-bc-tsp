@@ -13,7 +13,7 @@ Features:
 """
 
 import math
-from typing import Dict, List, Tuple, Optional
+from typing import Callable, Dict, List, Tuple, Optional
 import pulp
 
 
@@ -69,6 +69,7 @@ def solve_3d_uav_routing(
     time_limit: Optional[float] = None,
     target_weights: Optional[Dict[str, float]] = None,
     payload_factor: float = DEFAULT_PAYLOAD_FACTOR,
+    energy_fn: Optional[Callable[[Tuple, Tuple], float]] = None,
 ) -> Dict:
     """
     3D Batarya Kısıtlı İHA Rota Optimizasyonu (MILP).
@@ -83,6 +84,7 @@ def solve_3d_uav_routing(
         b_init         : Başlangıç bataryası (None ise b_max alınır)
         b_min          : Minimum güvenlik batarya rezervi (ör. 5.0)
         charger_copies : Her şarj istasyonunun en fazla kaç kez kullanılabileceği
+        energy_fn      : Bacak enerjisi e_ij(p, q); None ise düz çizgi modeli (compute_3d_energy)
     """
     if b_init is None:
         b_init = b_max
@@ -134,8 +136,9 @@ def solve_3d_uav_routing(
                 arcs.append((r, r2))
 
     # 3D Enerji matrisi (boş drone baz enerjisi)
+    leg_energy = energy_fn or compute_3d_energy
     e: Dict[Tuple[str, str], float] = {
-        (i, j): compute_3d_energy(coords[i], coords[j]) for (i, j) in arcs
+        (i, j): leg_energy(coords[i], coords[j]) for (i, j) in arcs
     }
 
     # Paket ağırlıkları (kg)

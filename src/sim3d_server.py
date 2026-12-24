@@ -81,9 +81,9 @@ ALPHA_DOWN = 0.03  # Alçalış (birim / metre)
 
 # Senaryo bazlı batarya kapasiteleri (b_max, b_init)
 SCENARIO_ENERGY_PROFILES: Dict[str, Tuple[float, float]] = {
-    "scenario1": (150.0, 150.0),
-    "scenario2": (65.0, 65.0),
-    "scenario3": (35.0, 35.0),
+    "scenario1": (185.0, 185.0),
+    "scenario2": (80.0, 80.0),
+    "scenario3": (55.0, 55.0),
     "scenario4": (65.0, 12.0),
 }
 
@@ -98,7 +98,10 @@ def get_energy_profile(filename: Optional[str]) -> Tuple[float, float]:
     return (65.0, 65.0)
 
 
-def classify_waypoint(seq: int, cmd: int, x: float, y: float, z: float, hold_sec: float) -> Tuple[str, str]:
+def classify_waypoint(
+    seq: int, cmd: int, x: float, y: float, z: float, hold_sec: float,
+    nodes: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Tuple[str, str]:
     """Waypoint koordinatını en yakın bilinen düğümle eşleştirip (node_type, label) döndürür.
     `z` burada araziden bağımsız (flat / AGL) referans irtifadır."""
     if cmd == 20:
@@ -108,7 +111,8 @@ def classify_waypoint(seq: int, cmd: int, x: float, y: float, z: float, hold_sec
 
     best_key: Optional[str] = None
     best_dist = 15.0
-    for key, node in KNOWN_NODES.items():
+    nodes = nodes if nodes is not None else KNOWN_NODES
+    for key, node in nodes.items():
         d = math.hypot(x - node["x"], y - node["y"])
         if d < best_dist:
             best_dist = d
@@ -119,7 +123,7 @@ def classify_waypoint(seq: int, cmd: int, x: float, y: float, z: float, hold_sec
             return "depot", "Başlangıç Konumu"
         return "waypoint", MAV_CMD_NAMES.get(cmd, f"WP #{seq}")
 
-    node = KNOWN_NODES[best_key]
+    node = nodes[best_key]
     ntype = node["type"]
     if ntype == "depot":
         return "depot", "DEPOT (Home)"
@@ -150,6 +154,19 @@ def _get_buildings() -> List[Dict[str, Any]]:
         campus = load_campus_map(MISSIONS_DIR / "ieu_campus_3d.osm")
         _CACHED_CAMPUS_BUILDINGS = campus.get("buildings", [])
     return _CACHED_CAMPUS_BUILDINGS
+
+
+_PROFILE_ENERGY = None
+
+
+def _get_profile_energy():
+    """MILP için gerçek uçuş profiline dayalı bacak enerjisi fonksiyonu (bir kez kurulur)."""
+    global _PROFILE_ENERGY
+    if _PROFILE_ENERGY is None:
+        from flight_profile import build_profile_energy
+
+        _PROFILE_ENERGY = build_profile_energy(_get_terrain(), _get_buildings())
+    return _PROFILE_ENERGY
 
 
 def _building_center_xy(bld: Dict[str, Any]) -> Tuple[float, float]:
@@ -630,10 +647,20 @@ def parse_qgc_plan_file(path: Path, custom_nodes: Optional[Dict[str, Dict[str, A
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Geçersiz .plan JSON dosyası: {exc}") from exc
 
+    # Rastgele senaryonun düğümleri ve bataryası dosyada saklanır (listeden yeniden açılınca kaybolmasın)
+    sim_meta = data.get("simulator") or {}
+    if custom_nodes is None:
+        custom_nodes = sim_meta.get("nodes")
+    if energy_override is None and "b_max" in sim_meta:
+        energy_override = (float(sim_meta["b_max"]), float(sim_meta["b_init"]))
+
     terrain = _get_terrain()
     buildings = _get_buildings()
     mission = data.get("mission", {})
     is_terrain_aware = bool(mission.get("terrainAware", False))
+    base_nodes = custom_nodes if custom_nodes is not None else KNOWN_NODES
+    placed_nodes = _enrich_nodes_with_terrain(base_nodes, terrain, buildings=buildings)
+    match_nodes = placed_nodes if is_terrain_aware else base_nodes
     planned_home = mission.get("plannedHomePosition", [DEFAULT_ORIGIN_LAT, DEFAULT_ORIGIN_LON, 0.0])
     home_lat = float(planned_home[0]) if len(planned_home) >= 2 else DEFAULT_ORIGIN_LAT
     home_lon = float(planned_home[1]) if len(planned_home) >= 2 else DEFAULT_ORIGIN_LON
@@ -705,7 +732,7 @@ def parse_qgc_plan_file(path: Path, custom_nodes: Optional[Dict[str, Dict[str, A
                 z = round(gz + raw_z, 2)
 
         raw_items.append((seq, 0, frame, cmd, p1, p2, p3, p4, lat_eff, lon_eff, agl, 1))
-        node_type, label = classify_waypoint(seq, cmd, x, y, agl, p1)
+        node_type, label = classify_waypoint(seq, cmd, x, y, agl, p1, match_nodes)
         wa = {
             "seq": seq,
             "cmd": cmd,
@@ -730,9 +757,8 @@ def parse_qgc_plan_file(path: Path, custom_nodes: Optional[Dict[str, Dict[str, A
         waypoints.append(wa)
         seq += 1
 
-    base_nodes = custom_nodes if custom_nodes is not None else KNOWN_NODES
     prof = _apply_mission_profile(
-        waypoints, buildings, terrain, home_gz, home_lat, home_lon, known_map=base_nodes
+        waypoints, buildings, terrain, home_gz, home_lat, home_lon, known_map=match_nodes
     )
     waypoints = prof["waypoints"]
     b_max, b_init = energy_override if energy_override else get_energy_profile(path.name)
@@ -751,9 +777,7 @@ def parse_qgc_plan_file(path: Path, custom_nodes: Optional[Dict[str, Dict[str, A
         "waypoints": waypoints,
         "flight_path": prof["flight_path"],
         "raw_items": raw_items,
-        "known_nodes": _enrich_nodes_with_terrain(
-            base_nodes, terrain, already_terrain_aware=is_terrain_aware, buildings=buildings
-        ),
+        "known_nodes": placed_nodes,
     }
 
 
@@ -927,6 +951,7 @@ def parse_waypoints_file(path: Path) -> Dict[str, Any]:
     home_xyz = (0.0, 0.0, 0.0)
     home_gz = get_terrain_elevation(0.0, 0.0, terrain)
     home_gps = (DEFAULT_ORIGIN_LAT, DEFAULT_ORIGIN_LON, 0.0)
+    placed_nodes = _enrich_nodes_with_terrain(KNOWN_NODES, terrain, buildings=buildings)
 
     for line in lines[1:]:
         stripped = line.strip()
@@ -968,7 +993,9 @@ def parse_waypoints_file(path: Path) -> Dict[str, Any]:
             agl = round(raw_z, 2)
             z = round(gz + raw_z, 2)
 
-        node_type, label = classify_waypoint(seq, cmd, x, y, agl, p1)
+        node_type, label = classify_waypoint(seq, cmd, x, y, agl, p1, placed_nodes)
+        if node_type == "waypoint":  # Eski, çatıya kaydırılmamış koordinatlar
+            node_type, label = classify_waypoint(seq, cmd, x, y, agl, p1)
         waypoints.append(
             {
                 "seq": seq,
@@ -991,7 +1018,7 @@ def parse_waypoints_file(path: Path) -> Dict[str, Any]:
         )
 
     prof = _apply_mission_profile(
-        waypoints, buildings, terrain, home_gz, home_gps[0], home_gps[1], known_map=KNOWN_NODES
+        waypoints, buildings, terrain, home_gz, home_gps[0], home_gps[1], known_map=placed_nodes
     )
     waypoints = prof["waypoints"]
     b_max, b_init = get_energy_profile(path.name)
@@ -1010,9 +1037,7 @@ def parse_waypoints_file(path: Path) -> Dict[str, Any]:
         "waypoints": waypoints,
         "flight_path": prof["flight_path"],
         "raw_items": raw_items,
-        "known_nodes": _enrich_nodes_with_terrain(
-            KNOWN_NODES, terrain, already_terrain_aware=False, buildings=buildings
-        ),
+        "known_nodes": placed_nodes,
     }
 
 
@@ -1400,10 +1425,12 @@ def create_random_mission(req: RandomMissionRequest) -> Dict[str, Any]:
     Harita-bilinçli (OSM binalarından temiz) 3D BC-TSP MILP rastgele görev üretir.
     - Şarj istasyonları (CS) ve acil iniş alanları (SL) yalnızca binalardan >=14m açık zemine konur.
     - Havadaki hedefler (T) altındaki binaların en az 12m üstüne yerleştirilir.
-    - MILP çözücü gerçek dünya engel tırmanış payı için b_min=12.0 güvenlik rezervi bırakır.
+    - MILP, çatı üstü tırmanışları içeren gerçek uçuş maliyetini ve %20 batarya rezervini kullanır.
+    - Tüm hedefleri gezip depoya dönen bir rota yoksa batarya büyütülüp yeniden çözülür.
     """
     import secrets
     import numpy as np
+    from flight_profile import RESERVE_RATIO
     from qgc_export import build_qgc_plan, export_plan_file
     from uav_bc_tsp_3d import solve_3d_uav_routing
 
@@ -1511,24 +1538,34 @@ def create_random_mission(req: RandomMissionRequest) -> Dict[str, Any]:
         t_name: weight_pool[idx % len(weight_pool)]
         for idx, t_name in enumerate(targets.keys())
     }
-    res = solve_3d_uav_routing(
-        start_coord=depot,
-        depot_coord=depot,
-        targets=targets,
-        chargers=charging_stations,
-        safe_zones=safe_landing_zones,
-        b_max=b_max,
-        b_init=b_init,
-        b_min=12.0,  # Gerçek dünya bina tırmanışı & rüzgar güvenlik rezervi
-        target_weights=target_weights,
-    )
-    if res.get("status") != "Optimal" or not res.get("route"):
-        raise HTTPException(status_code=500, detail="Rastgele senaryo için optimal rota bulunamadı.")
+    # Optimal drone görevi mutlaka tamamlayabilsin: tam tur + depoya dönüş yoksa bataryayı büyüt
+    init_ratio, base_b_max = b_init / b_max, b_max
+    for scale in (1.0, 1.25, 1.6, 2.0, 2.5):
+        b_max = round(base_b_max * scale, 1)
+        b_init = round(init_ratio * b_max, 1)
+        res = solve_3d_uav_routing(
+            start_coord=depot,
+            depot_coord=depot,
+            targets=targets,
+            chargers=charging_stations,
+            safe_zones=safe_landing_zones,
+            b_max=b_max,
+            b_init=b_init,
+            b_min=RESERVE_RATIO * b_max,
+            time_limit=10.0,
+            target_weights=target_weights,
+            energy_fn=_get_profile_energy(),
+        )
+        if (
+            res.get("status") == "Optimal"
+            and res["route"][-1] == "DEPOT_END"
+            and len(res["visited_targets"]) == len(targets)
+        ):
+            break
+    else:
+        raise HTTPException(status_code=500, detail="Tüm hedefleri tamamlayan bir rota bulunamadı, tekrar deneyin.")
 
     plan = build_qgc_plan(res, safe_landing_zones=safe_landing_zones, terrain_aware=True)
-    out_path = MISSIONS_DIR / "random_scenario.plan"
-    export_plan_file(plan, str(out_path))
-
     custom_nodes: Dict[str, Dict[str, Any]] = {
         "DEPOT": {"x": depot_x, "y": depot_y, "z": depot_gz, "type": "depot", "label": "DEPOT (Home)"},
     }
@@ -1545,6 +1582,10 @@ def create_random_mission(req: RandomMissionRequest) -> Dict[str, Any]:
         custom_nodes[k] = {"x": x, "y": y, "z": z, "type": "charger", "label": f"Şarj Noktası {k}"}
     for k, (x, y, z) in safe_landing_zones.items():
         custom_nodes[k] = {"x": x, "y": y, "z": z, "type": "safe_land", "label": f"Acil İniş {k}"}
+
+    plan["simulator"] = {"b_max": b_max, "b_init": b_init, "nodes": custom_nodes}
+    out_path = MISSIONS_DIR / "random_scenario.plan"
+    export_plan_file(plan, str(out_path))
 
     parsed = _attach_naive_comparison(
         parse_qgc_plan_file(
