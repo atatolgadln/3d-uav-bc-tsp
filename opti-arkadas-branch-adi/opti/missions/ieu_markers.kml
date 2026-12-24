@@ -1,0 +1,112 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+  <Document>
+    <name>3D UAV Checkpoint Etiketleri</name>
+    <Style id="style_depot">
+      <IconStyle><color>ffff8800</color><scale>1.2</scale></IconStyle>
+      <LabelStyle><color>ffffcc66</color><scale>1.1</scale></LabelStyle>
+    </Style>
+    <Style id="style_target">
+      <IconStyle><color>ffffcc00</color><scale>1.1</scale></IconStyle>
+      <LabelStyle><color>ffffffff</color><scale>1.0</scale></LabelStyle>
+    </Style>
+    <Style id="style_charger">
+      <IconStyle><color>ff00dd44</color><scale>1.2</scale></IconStyle>
+      <LabelStyle><color>ff66ff88</color><scale>1.1</scale></LabelStyle>
+    </Style>
+    <Style id="style_safe">
+      <IconStyle><color>ff0066ff</color><scale>1.1</scale></IconStyle>
+      <LabelStyle><color>ff66aaff</color><scale>1.0</scale></LabelStyle>
+    </Style>
+    <Placemark>
+      <name>DEPOT (Kalkış/Dönüş)</name>
+      <description>Ana depo ve kalkış noktası (0m)</description>
+      <styleUrl>#style_depot</styleUrl>
+      <Point>
+        <altitudeMode>relativeToGround</altitudeMode>
+        <coordinates>27.0449000,38.3887000,0.0</coordinates>
+      </Point>
+    </Placemark>
+    <Placemark>
+      <name>Hedef T1 (40m)</name>
+      <description>3D Teslimat/Görev Hedefi T1 — İrtifa 40m</description>
+      <styleUrl>#style_target</styleUrl>
+      <Point>
+        <altitudeMode>relativeToGround</altitudeMode>
+        <coordinates>27.0469629,38.3897780,40.0</coordinates>
+      </Point>
+    </Placemark>
+    <Placemark>
+      <name>Hedef T2 (75m)</name>
+      <description>3D Teslimat/Görev Hedefi T2 — İrtifa 75m</description>
+      <styleUrl>#style_target</styleUrl>
+      <Point>
+        <altitudeMode>relativeToGround</altitudeMode>
+        <coordinates>27.0497135,38.3901373,75.0</coordinates>
+      </Point>
+    </Placemark>
+    <Placemark>
+      <name>Hedef T3 (90m)</name>
+      <description>3D Teslimat/Görev Hedefi T3 — İrtifa 90m</description>
+      <styleUrl>#style_target</styleUrl>
+      <Point>
+        <altitudeMode>relativeToGround</altitudeMode>
+        <coordinates>27.0508596,38.3927424,90.0</coordinates>
+      </Point>
+    </Placemark>
+    <Placemark>
+      <name>Hedef T4 (60m)</name>
+      <description>3D Teslimat/Görev Hedefi T4 — İrtifa 60m</description>
+      <styleUrl>#style_target</styleUrl>
+      <Point>
+        <altitudeMode>relativeToGround</altitudeMode>
+        <coordinates>27.0477652,38.3931916,60.0</coordinates>
+      </Point>
+    </Placemark>
+    <Placemark>
+      <name>Hedef T5 (35m)</name>
+      <description>3D Teslimat/Görev Hedefi T5 — İrtifa 35m</description>
+      <styleUrl>#style_target</styleUrl>
+      <Point>
+        <altitudeMode>relativeToGround</altitudeMode>
+        <coordinates>27.0459315,38.3917543,35.0</coordinates>
+      </Point>
+    </Placemark>
+    <Placemark>
+      <name>Şarj Noktası CS1</name>
+      <description>Ara Şarj İstasyonu CS1 (Batarya %100 yenileme)</description>
+      <styleUrl>#style_charger</styleUrl>
+      <Point>
+        <altitudeMode>relativeToGround</altitudeMode>
+        <coordinates>27.0483382,38.3909458,0.0</coordinates>
+      </Point>
+    </Placemark>
+    <Placemark>
+      <name>Şarj Noktası CS2</name>
+      <description>Ara Şarj İstasyonu CS2 (Batarya %100 yenileme)</description>
+      <styleUrl>#style_charger</styleUrl>
+      <Point>
+        <altitudeMode>relativeToGround</altitudeMode>
+        <coordinates>27.0500574,38.3918441,0.0</coordinates>
+      </Point>
+    </Placemark>
+    <Placemark>
+      <name>Acil İniş SL1</name>
+      <description>Güvenli Acil İniş Alanı SL1</description>
+      <styleUrl>#style_safe</styleUrl>
+      <Point>
+        <altitudeMode>relativeToGround</altitudeMode>
+        <coordinates>27.0471922,38.3913949,0.0</coordinates>
+      </Point>
+    </Placemark>
+    <Placemark>
+      <name>Acil İniş SL2</name>
+      <description>Güvenli Acil İniş Alanı SL2</description>
+      <styleUrl>#style_safe</styleUrl>
+      <Point>
+        <altitudeMode>relativeToGround</altitudeMode>
+        <coordinates>27.0504012,38.3922933,0.0</coordinates>
+      </Point>
+    </Placemark>
+  </Document>
+</kml>

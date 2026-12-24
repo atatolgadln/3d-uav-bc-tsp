@@ -3,6 +3,7 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { RealWorldFlightEngine } from "/static/flight_engine.js?v=10";
 import { LivingWorldProps } from "/static/world_props.js?v=10";
+import { buildRealisticBuildings } from "/static/building_builder.js?v=2";
 
 // =============================================================================
 // 1. Yardımcı Dönüşümler: ENU (x=Doğu, y=Kuzey, z=İrtifa) -> Three.js (Y-Up)
@@ -136,7 +137,7 @@ function buildTerrainMeshAndGrid(isDay) {
   const centerY = 260;
   const planeW = 1800;
   const planeH = 1800;
-  const segs = 120;
+  const segs = 180;
 
   const geo = new THREE.PlaneGeometry(planeW, planeH, segs, segs);
   geo.rotateX(-Math.PI / 2);
@@ -151,6 +152,12 @@ function buildTerrainMeshAndGrid(isDay) {
     pos.setY(i, gz - 0.08);
 
     const col = terrainColorForHeight(gz, isDay);
+    // Dik Balçova yokuşlarında (ör. Çağdaş Cd. %15-20+) hafif topoğrafik eğim vurgusu
+    const slope = getTerrainSlopePct(enuX, enuY);
+    if (slope > 10.0) {
+      const sFactor = Math.min(1.0, (slope - 10.0) / 18.0);
+      col.offsetHSL(0, sFactor * 0.06, isDay ? -sFactor * 0.09 : sFactor * 0.06);
+    }
     colors[i * 3] = col.r;
     colors[i * 3 + 1] = col.g;
     colors[i * 3 + 2] = col.b;
@@ -216,6 +223,24 @@ function buildTerrainMeshAndGrid(isDay) {
     });
     terrainGroup.add(new THREE.LineSegments(majorGeo, majorMat));
   }
+
+  // Balçova / İEÜ gerçek yol ve yokuş etiketleri (Copernicus EU-DEM kotlarıyla)
+  if (terrainEnabled && campusMapData?.terrain) {
+    const landmarks = [
+      { text: "Çağdaş Cd. (%20.5 Yokuş)", x: -18, y: 320, border: "#f59e0b" },
+      { text: "Çağdaş Cd. Üst (%20.3)", x: 78, y: -17, border: "#f59e0b" },
+      { text: "Sakarya Cd. (Üst Kot)", x: -110, y: -112, border: "#38bdf8" },
+      { text: "İEÜ Kampüsü", x: -45, y: 20, border: "#a855f7" },
+    ];
+    for (let i = 0; i < landmarks.length; i++) {
+      const lm = landmarks[i];
+      const gz = sampleTerrainZ(lm.x, lm.y);
+      const sp = makeLabelSprite(lm.text, "rgba(15, 23, 42, 0.82)", lm.border);
+      sp.scale.set(34, 8.5, 1);
+      sp.position.copy(enuToThree(lm.x, lm.y, gz + 34));
+      terrainGroup.add(sp);
+    }
+  }
 }
 
 function applyTheme(isDay) {
@@ -227,6 +252,7 @@ function applyTheme(isDay) {
   hemiLight.groundColor.setHex(isDay ? 0x64748b : 0x0f172a);
   hemiLight.intensity = isDay ? 1.15 : 0.95;
   dirLight.intensity = isDay ? 1.65 : 1.25;
+  buildingThemeUniforms.uIsDay.value = isDay ? 1.0 : 0.0;
   buildTerrainMeshAndGrid(isDay);
 }
 
@@ -298,6 +324,10 @@ const xrayUniforms = {
   uDualXray: { value: 0.0 },
 };
 
+const buildingThemeUniforms = {
+  uIsDay: { value: 0.0 },
+};
+
 const highlightGroup = new THREE.Group();
 scene.add(highlightGroup);
 
@@ -330,142 +360,28 @@ function buildCampusGeometry(mapData) {
   buildingById.clear();
   highlightMeshes.clear();
 
-  const bGeos = [];
   const buildings = mapData.buildings || [];
+  const buildingsGroup = buildRealisticBuildings({
+    buildings,
+    terrainEnabled,
+    xrayUniforms,
+    buildingThemeUniforms,
+    buildingById,
+  });
+  cityGroup.add(buildingsGroup);
 
-  for (let i = 0; i < buildings.length; i++) {
-    const b = buildings[i];
-    buildingById.set(b.id, b);
-    const poly = b.polygon;
-    if (!poly || poly.length < 3) continue;
-
-    // Shape 2D (x, y) -> rotateX(-PI/2) yaptığımızda (x, 0, -y) olur!
-    // Yani Three.js Y-up ENU dönüşümü ile birebir hizalanır!
-    const shape = new THREE.Shape();
-    shape.moveTo(poly[0][0], poly[0][1]);
-    for (let k = 1; k < poly.length; k++) {
-      shape.lineTo(poly[k][0], poly[k][1]);
-    }
-    shape.closePath();
-
-    const baseZ = terrainEnabled ? (b.base_z ?? (b.ground_z ?? 0) - 2.0) : 0;
-    const roofZ = terrainEnabled ? (b.roof_z ?? (b.ground_z ?? 0) + b.height) : b.height;
-    const extDepth = Math.max(1.5, roofZ - baseZ);
-
-    let geo;
-    try {
-      geo = new THREE.ExtrudeGeometry(shape, {
-        depth: extDepth,
-        bevelEnabled: false,
-        steps: 1,
-      });
-    } catch {
-      continue;
-    }
-
-    // Extrude +Z yönünde uzar; rotateX(-PI/2) ile (x, y, z) -> (x, z, -y) olur (ENU -> Three.js!)
-    geo.rotateX(-Math.PI / 2);
-    if (baseZ !== 0) {
-      geo.translate(0, baseZ, 0);
-    }
-
-    const nonIndexed = geo.index ? geo.toNonIndexed() : geo;
-    const pos = nonIndexed.attributes.position;
-    const colors = new Float32Array(pos.count * 3);
-    const baseCol = getBuildingColor(b);
-    const roofCol = baseCol.clone().offsetHSL(0, 0, 0.1);
-
-    for (let v = 0; v < pos.count; v++) {
-      const vy = pos.getY(v);
-      const col = vy > roofZ - 0.4 ? roofCol : baseCol;
-      colors[v * 3] = col.r;
-      colors[v * 3 + 1] = col.g;
-      colors[v * 3 + 2] = col.b;
-    }
-    nonIndexed.setAttribute("color", new THREE.BufferAttribute(colors, 3));
-    if (nonIndexed.attributes.uv) nonIndexed.deleteAttribute("uv");
-    bGeos.push(nonIndexed);
-  }
-
-  if (bGeos.length > 0) {
-    const merged = mergeGeometries(bGeos, false);
-    bGeos.forEach((g) => g.dispose());
-    if (merged) {
-      const mat = new THREE.MeshStandardMaterial({
-        vertexColors: true,
-        roughness: 0.78,
-        metalness: 0.16,
-      });
-      // Kamera ile drone arasına giren binaları anlık X-Ray şeffaf yap (sıfır alpha-sorting hatası!)
-      mat.onBeforeCompile = (shader) => {
-        shader.uniforms.uCamPos = xrayUniforms.uCamPos;
-        shader.uniforms.uDronePos = xrayUniforms.uDronePos;
-        shader.uniforms.uDronePos2 = xrayUniforms.uDronePos2;
-        shader.uniforms.uDualXray = xrayUniforms.uDualXray;
-        shader.vertexShader = shader.vertexShader
-          .replace(
-            "#include <common>",
-            "#include <common>\nvarying vec3 vXrayWorldPos;"
-          )
-          .replace(
-            "#include <worldpos_vertex>",
-            "#include <worldpos_vertex>\nvXrayWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;"
-          );
-        shader.fragmentShader = shader.fragmentShader
-          .replace(
-            "#include <common>",
-            `#include <common>
-            uniform vec3 uCamPos;
-            uniform vec3 uDronePos;
-            uniform vec3 uDronePos2;
-            uniform float uDualXray;
-            varying vec3 vXrayWorldPos;
-            bool hitsCorridor(vec3 p, vec3 a, vec3 b, float radius) {
-              vec3 ab = b - a;
-              float lenSq = max(dot(ab, ab), 0.001);
-              float t = dot(p - a, ab) / lenSq;
-              if (t <= 0.02 || t >= 0.96) return false;
-              vec3 closest = a + t * ab;
-              return length(p - closest) < radius;
-            }`
-          )
-          .replace(
-            "#include <dithering_fragment>",
-            `float distToCam = length(vXrayWorldPos - uCamPos);
-            bool block1 = hitsCorridor(vXrayWorldPos, uCamPos, uDronePos, 17.5);
-            bool block2 = uDualXray > 0.5 && hitsCorridor(vXrayWorldPos, uCamPos, uDronePos2, 17.5);
-            if (block1 || block2 || distToCam < 11.0) {
-              vec2 cell = mod(floor(gl_FragCoord.xy), 4.0);
-              float keep = step(3.5, cell.x + cell.y * 0.25);
-              if (keep < 0.5) discard;
-              gl_FragColor.rgb = mix(gl_FragColor.rgb, vec3(0.22, 0.74, 0.97), 0.28);
-            }
-            #include <dithering_fragment>`
-          );
-      };
-      const cityMesh = new THREE.Mesh(merged, mat);
-      cityMesh.castShadow = true;
-      cityMesh.receiveShadow = true;
-      cityGroup.add(cityMesh);
-
-      // Binaların konturları gece modunda da net seçilsin
-      const edgeGeo = new THREE.EdgesGeometry(merged, 28);
-      const edgeMat = new THREE.LineBasicMaterial({
-        color: 0x60a5fa,
-        transparent: true,
-        opacity: 0.22,
-      });
-      cityGroup.add(new THREE.LineSegments(edgeGeo, edgeMat));
-    }
-  }
-
-  // Yolları çiz (OSM highway — Balçova arazi eğimine tam oturan 3D şeritler)
+  // Yolları çiz (OSM highway — araç yolları ve kampüs yaya yolları/merdivenler ayrı tonlarda)
   const roads = mapData.roads || [];
-  const roadVerts = [];
+  const asphaltVerts = [];
+  const walkwayVerts = [];
+  const WALKWAY_TYPES = new Set(["footway", "steps", "pedestrian", "path", "cycleway"]);
   for (let i = 0; i < roads.length; i++) {
     const r = roads[i];
     const pts = r.points;
     if (!pts || pts.length < 2) continue;
+    const isWalk = WALKWAY_TYPES.has(r.type);
+    const targetVerts = isWalk ? walkwayVerts : asphaltVerts;
+    const zLift = isWalk ? 0.19 : 0.14;
     const hw = (r.width || 5.0) * 0.5;
     for (let k = 0; k < pts.length - 1; k++) {
       const [x1, y1] = pts[k];
@@ -488,21 +404,21 @@ function buildCampusGeometry(mapData) {
         const bLx = bx + nx * hw, bLy = by + ny * hw;
         const bRx = bx - nx * hw, bRy = by - ny * hw;
 
-        const zAL = sampleTerrainZ(aLx, aLy) + 0.14;
-        const zAR = sampleTerrainZ(aRx, aRy) + 0.14;
-        const zBL = sampleTerrainZ(bLx, bLy) + 0.14;
-        const zBR = sampleTerrainZ(bRx, bRy) + 0.14;
+        const zAL = sampleTerrainZ(aLx, aLy) + zLift;
+        const zAR = sampleTerrainZ(aRx, aRy) + zLift;
+        const zBL = sampleTerrainZ(bLx, bLy) + zLift;
+        const zBR = sampleTerrainZ(bRx, bRy) + zLift;
 
-        roadVerts.push(
+        targetVerts.push(
           aLx, zAL, -aLy, aRx, zAR, -aRy, bLx, zBL, -bLy,
           bLx, zBL, -bLy, aRx, zAR, -aRy, bRx, zBR, -bRy
         );
       }
     }
   }
-  if (roadVerts.length > 0) {
+  if (asphaltVerts.length > 0) {
     const roadGeo = new THREE.BufferGeometry();
-    roadGeo.setAttribute("position", new THREE.Float32BufferAttribute(roadVerts, 3));
+    roadGeo.setAttribute("position", new THREE.Float32BufferAttribute(asphaltVerts, 3));
     roadGeo.computeVertexNormals();
     const roadMat = new THREE.MeshStandardMaterial({
       color: 0x1f2b3d,
@@ -513,6 +429,20 @@ function buildCampusGeometry(mapData) {
     const roadMesh = new THREE.Mesh(roadGeo, roadMat);
     roadMesh.receiveShadow = true;
     cityGroup.add(roadMesh);
+  }
+  if (walkwayVerts.length > 0) {
+    const walkGeo = new THREE.BufferGeometry();
+    walkGeo.setAttribute("position", new THREE.Float32BufferAttribute(walkwayVerts, 3));
+    walkGeo.computeVertexNormals();
+    const walkMat = new THREE.MeshStandardMaterial({
+      color: 0x475569,
+      roughness: 0.9,
+      metalness: 0.04,
+      side: THREE.DoubleSide,
+    });
+    const walkMesh = new THREE.Mesh(walkGeo, walkMat);
+    walkMesh.receiveShadow = true;
+    cityGroup.add(walkMesh);
   }
 }
 
@@ -852,26 +782,38 @@ function renderKnownNodes(knownNodes) {
       sp.position.copy(enuToThree(n.x, n.y, displayZ + 11));
       markersGroup.add(sp);
     } else {
-      // Yer pedi (Depot / Şarj / Acil İniş) — KESİNLİKLE GERÇEK ARAZİ YÜZEYİNE (gz) OTURUR!
+      // Yer pedi (Depot / Şarj / Acil İniş) — eğimli arazide gömülmemesi için çevre kotuna göre platform
+      let maxLocalGz = gz;
+      if (terrainEnabled) {
+        const padR = 9.5;
+        for (let a = 0; a < 8; a++) {
+          const ang = (a / 8) * Math.PI * 2;
+          const sGz = sampleTerrainZ(n.x + Math.cos(ang) * padR, n.y + Math.sin(ang) * padR);
+          if (sGz > maxLocalGz) maxLocalGz = sGz;
+        }
+      }
+      const topZ = maxLocalGz + 0.35;
+      const padHeight = Math.max(2.4, (topZ - gz) + 2.2);
+
       const pad = new THREE.Mesh(
-        new THREE.CylinderGeometry(8.5, 9.5, 0.7, 28),
-        new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 0.35 })
+        new THREE.CylinderGeometry(8.5, 9.6, padHeight, 28),
+        new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 0.32, roughness: 0.6 })
       );
-      pad.position.copy(enuToThree(n.x, n.y, gz + 0.35));
+      pad.position.copy(enuToThree(n.x, n.y, topZ - padHeight * 0.5));
       markersGroup.add(pad);
 
       const ring = new THREE.Mesh(
-        new THREE.RingGeometry(10.5, 12.2, 32),
-        new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.6, side: THREE.DoubleSide })
+        new THREE.RingGeometry(10.0, 11.6, 32),
+        new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.65, side: THREE.DoubleSide })
       );
       ring.rotation.x = -Math.PI / 2;
-      ring.position.copy(enuToThree(n.x, n.y, gz + 0.2));
+      ring.position.copy(enuToThree(n.x, n.y, topZ + 0.08));
       markersGroup.add(ring);
 
       const borderHex = "#" + color.toString(16).padStart(6, "0");
       const kotStr = terrainEnabled && Math.abs(gz) > 0.5 ? ` (${gz >= 0 ? "+" : ""}${gz.toFixed(0)}m)` : "";
       const sp = makeLabelSprite(`${key}${kotStr}`, "rgba(15,23,42,0.9)", borderHex);
-      sp.position.copy(enuToThree(n.x, n.y, gz + 12));
+      sp.position.copy(enuToThree(n.x, n.y, topZ + 14.5));
       markersGroup.add(sp);
     }
   });

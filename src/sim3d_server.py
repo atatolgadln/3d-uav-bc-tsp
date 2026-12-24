@@ -34,6 +34,7 @@ if _SRC_DIR not in sys.path:
 
 from osm_map import (
     find_building_under,
+    find_nearest_clear_spot,
     is_clear_of_buildings,
     load_campus_map,
     max_building_height_near,
@@ -152,29 +153,49 @@ def _get_buildings() -> List[Dict[str, Any]]:
 
 
 def _building_center_xy(bld: Dict[str, Any]) -> Tuple[float, float]:
-    """Binanın çatı yüzeyinin tam ortasında (poligonun kesin içinde) güvenli bir (x, y) noktası döndürür."""
+    """Binanın çatı yüzeyinin kenarlarından en uzak, tam ortasındaki güvenli (x, y) noktasını döndürür."""
     poly = bld.get("polygon") or []
+    holes = bld.get("holes") or []
     cx = float(bld.get("cx", 0.0))
     cy = float(bld.get("cy", 0.0))
     if not poly:
         return round(cx, 2), round(cy, 2)
-    if _point_in_poly(cx, cy, poly):
-        return round(cx, 2), round(cy, 2)
 
-    # L/U şekilli binalarda centroid dışarı düşerse: bbox içinde kenarlara en uzak iç noktayı seç
+    def _edge_clearance(px: float, py: float) -> float:
+        if not _point_in_poly(px, py, poly):
+            return -1.0
+        for h in holes:
+            if len(h) >= 3 and _point_in_poly(px, py, h):
+                return -1.0
+        min_d = float("inf")
+        rings = [poly] + [h for h in holes if len(h) >= 3]
+        for ring in rings:
+            n = len(ring)
+            for i in range(n):
+                x1, y1 = ring[i]
+                x2, y2 = ring[(i + 1) % n]
+                dx, dy = x2 - x1, y2 - y1
+                l2 = dx * dx + dy * dy
+                if l2 < 1e-9:
+                    d = math.hypot(px - x1, py - y1)
+                else:
+                    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / l2))
+                    d = math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+                if d < min_d:
+                    min_d = d
+        return min_d
+
     min_x, min_y, max_x, max_y = bld["bbox"]
     best_pt = (cx, cy)
-    best_score = -1.0
-    for ix in range(1, 6):
-        px = min_x + (max_x - min_x) * (ix / 6.0)
-        for iy in range(1, 6):
-            py = min_y + (max_y - min_y) * (iy / 6.0)
-            if not _point_in_poly(px, py, poly):
-                continue
-            # Poligon köşelerine/kenarlarına olan minimum mesafeyi maksimize et
-            min_edge_d = min(math.hypot(px - vx, py - vy) for vx, vy in poly)
-            if min_edge_d > best_score:
-                best_score = min_edge_d
+    best_score = _edge_clearance(cx, cy)
+
+    for ix in range(1, 9):
+        px = min_x + (max_x - min_x) * (ix / 9.0)
+        for iy in range(1, 9):
+            py = min_y + (max_y - min_y) * (iy / 9.0)
+            sc = _edge_clearance(px, py)
+            if sc > best_score:
+                best_score = sc
                 best_pt = (px, py)
     return round(best_pt[0], 2), round(best_pt[1], 2)
 
@@ -220,6 +241,7 @@ def _enrich_nodes_with_terrain(
                yoksa z = terrainZ. Ayrıca `cruise_z` = hedef üstünde güvenli seyir irtifası.
     """
     enriched: Dict[str, Dict[str, Any]] = {}
+    placed_pads: List[Tuple[float, float]] = []
     for key, node in nodes.items():
         item = dict(node)
         x = float(item["x"])
@@ -229,6 +251,16 @@ def _enrich_nodes_with_terrain(
         item["ground_z"] = gz
         ntype = item.get("type")
         if ntype in ("depot", "charger", "safe_land"):
+            if buildings:
+                cx, cy = find_nearest_clear_spot(
+                    x, y, buildings, min_margin=16.0, avoid_points=placed_pads, avoid_dist=32.0
+                )
+                x, y = cx, cy
+                item["x"] = cx
+                item["y"] = cy
+                gz = get_terrain_elevation(x, y, terrain)
+                item["ground_z"] = gz
+            placed_pads.append((x, y))
             item["z"] = gz
             item["flat_z"] = 0.0
             item["on_roof"] = False
@@ -355,6 +387,13 @@ def _apply_mission_profile(
 
         # 1) Temas yüzeyi belirle
         if ntype in ("depot", "charger", "safe_land") or cmd in (20, 21, 22):
+            if buildings:
+                cx, cy = find_nearest_clear_spot(x, y, buildings, min_margin=16.0)
+                x, y = cx, cy
+                w["x"] = cx
+                w["y"] = cy
+                gz = get_terrain_elevation(x, y, terrain)
+                w["ground_z"] = gz
             surface_z = gz
             on_roof = False
             roof_z = gz
@@ -1378,8 +1417,9 @@ def create_random_mission(req: RandomMissionRequest) -> Dict[str, Any]:
     b_max = req.b_max if req.b_max is not None else float(65 + secrets.randbelow(36))  # 65..100
 
     rng = np.random.default_rng(seed)
-    depot_gz = get_terrain_elevation(0.0, 0.0, terrain)
-    depot = (0.0, 0.0, depot_gz)
+    depot_x, depot_y = find_nearest_clear_spot(0.0, 0.0, buildings, min_margin=16.0)
+    depot_gz = get_terrain_elevation(depot_x, depot_y, terrain)
+    depot = (depot_x, depot_y, depot_gz)
     placed_xy: List[Tuple[float, float]] = [(0.0, 0.0)]
 
     def sample_open_ground(x_range: Tuple[float, float], y_range: Tuple[float, float], min_dist: float = 70.0) -> Tuple[float, float]:
@@ -1483,7 +1523,7 @@ def create_random_mission(req: RandomMissionRequest) -> Dict[str, Any]:
     export_plan_file(plan, str(out_path))
 
     custom_nodes: Dict[str, Dict[str, Any]] = {
-        "DEPOT": {"x": 0.0, "y": 0.0, "z": depot_gz, "type": "depot", "label": "DEPOT (Home)"},
+        "DEPOT": {"x": depot_x, "y": depot_y, "z": depot_gz, "type": "depot", "label": "DEPOT (Home)"},
     }
     for k, (x, y, z) in targets.items():
         gz = get_terrain_elevation(x, y, terrain)

@@ -44,15 +44,23 @@ AERIAL_TARGETS: List[Tuple[float, float, float]] = [
 
 ROAD_WIDTHS: Dict[str, float] = {
     "motorway": 12.0,
+    "motorway_link": 8.0,
     "primary": 10.0,
     "primary_link": 8.0,
     "secondary": 8.5,
     "secondary_link": 7.0,
     "tertiary": 7.0,
+    "tertiary_link": 6.0,
     "residential": 5.5,
+    "living_street": 5.0,
     "unclassified": 5.0,
     "service": 3.8,
     "pedestrian": 4.2,
+    "footway": 2.4,
+    "steps": 2.4,
+    "path": 2.0,
+    "track": 3.2,
+    "cycleway": 2.2,
 }
 
 _CACHED_MAP: Optional[Dict[str, Any]] = None
@@ -102,30 +110,77 @@ def _parse_osm_height(tags: Dict[str, str], way_id: str, area: float) -> float:
         except ValueError:
             pass
 
-    # Gerçekçi deterministik bina yüksekliği (Balçova / İEÜ kampüsü mimarisi)
+    # Gerçekçi deterministik bina yüksekliği (Balçova / İEÜ kampüsü gerçek mimarisi)
     btype = tags.get("building", "yes").lower()
     r = _det_rand01(way_id)
     if btype in ("university", "dormitory"):
-        base = 24.0 + r * 20.0  # 24m - 44m kampüs blokları
+        base = 16.0 + r * 12.0  # 4-7 katlı kampüs blokları (16m - 28m)
     elif btype == "apartments":
-        base = 26.0 + r * 24.0  # 26m - 50m apartman blokları
+        base = 14.0 + r * 14.0  # 4-8 katlı Balçova apartmanları (14m - 28m)
     elif btype in ("school", "public", "commercial"):
-        base = 16.0 + r * 14.0
+        base = 12.0 + r * 10.0
     elif btype == "mosque":
-        base = 18.0 + r * 8.0
+        base = 16.0 + r * 6.0
     elif btype in ("roof", "greenhouse"):
-        base = 5.0 + r * 3.0
+        base = 4.5 + r * 2.5
     else:
-        if area > 850.0:
-            base = 28.0 + r * 26.0  # 28m - 54m büyük blok / kuleler
+        if area > 950.0:
+            base = 16.0 + r * 14.0  # Büyük kampüs / AVM blokları
         elif area > 350.0:
-            base = 18.0 + r * 20.0  # 18m - 38m orta-büyük yapılar
+            base = 13.0 + r * 11.0  # Orta-büyük yapılar
         elif area > 140.0:
-            base = 12.0 + r * 14.0  # 12m - 26m apartmanlar
+            base = 10.0 + r * 9.0   # Standart apartmanlar
         else:
-            base = 8.0 + r * 9.0    # 8m - 17m küçük yapılar
+            base = 6.5 + r * 6.5    # Küçük yapılar / evler
 
     return round(base, 1)
+
+
+def _stitch_rings(way_polylines: List[List[Tuple[float, float]]]) -> List[List[Tuple[float, float]]]:
+    """OSM multipolygon outer/inner way parçalarını uç uca ekleyip kapalı halkalara dönüştürür."""
+    rings: List[List[Tuple[float, float]]] = []
+    open_segs: List[List[Tuple[float, float]]] = []
+
+    for pts in way_polylines:
+        if len(pts) < 2:
+            continue
+        if pts[0] == pts[-1] and len(pts) >= 4:
+            rings.append(pts[:-1])
+        else:
+            open_segs.append(list(pts))
+
+    while open_segs:
+        curr = open_segs.pop(0)
+        changed = True
+        while changed and curr[0] != curr[-1]:
+            changed = False
+            for idx, seg in enumerate(open_segs):
+                if seg[0] == curr[-1]:
+                    curr.extend(seg[1:])
+                    open_segs.pop(idx)
+                    changed = True
+                    break
+                elif seg[-1] == curr[-1]:
+                    curr.extend(reversed(seg[:-1]))
+                    open_segs.pop(idx)
+                    changed = True
+                    break
+                elif seg[-1] == curr[0]:
+                    curr = seg[:-1] + curr
+                    open_segs.pop(idx)
+                    changed = True
+                    break
+                elif seg[0] == curr[0]:
+                    curr = list(reversed(seg[1:])) + curr
+                    open_segs.pop(idx)
+                    changed = True
+                    break
+        if len(curr) >= 4 and curr[0] == curr[-1]:
+            rings.append(curr[:-1])
+        elif len(curr) >= 3:
+            rings.append(curr)
+
+    return rings
 
 
 def _point_near_polygon(px: float, py: float, min_x: float, min_y: float, max_x: float, max_y: float, margin: float) -> bool:
@@ -173,120 +228,148 @@ def load_campus_map(
         lon = float(node.attrib["lon"])
         nodes[nid] = _gps_to_xy(lat, lon, origin_lat, origin_lon)
 
-    b_idx = 0
-    for way in root.findall("way"):
-        tags = {t.attrib["k"]: t.attrib["v"] for t in way.findall("tag")}
+    way_pts_by_id: Dict[str, List[Tuple[float, float]]] = {}
+    all_ways = root.findall("way")
+    for way in all_ways:
+        wid = way.attrib.get("id", "")
         nd_refs = [nd.attrib["ref"] for nd in way.findall("nd")]
         pts = [nodes[r] for r in nd_refs if r in nodes]
-        if len(pts) < 2:
+        if wid and len(pts) >= 2:
+            way_pts_by_id[wid] = pts
+
+    b_idx = 0
+
+    def _add_building_poly(
+        poly: List[Tuple[float, float]],
+        tags: Dict[str, str],
+        osm_id: str,
+        holes: Optional[List[List[Tuple[float, float]]]] = None,
+    ) -> None:
+        nonlocal b_idx
+        if len(poly) < 3:
+            return
+        xs = [p[0] for p in poly]
+        ys = [p[1] for p in poly]
+        pmin_x, pmax_x = min(xs), max(xs)
+        pmin_y, pmax_y = min(ys), max(ys)
+
+        # Aktif uçuş bölgesi dışında kalanları atla
+        if pmax_x < min_bx or pmin_x > max_bx or pmax_y < min_by or pmin_y > max_by:
+            return
+
+        area = _polygon_area(poly)
+        if area < 12.0:
+            return
+
+        height = _parse_osm_height(tags, osm_id, area)
+        cx = round(sum(xs) / len(xs), 1)
+        cy = round(sum(ys) / len(ys), 1)
+
+        if terrain is not None:
+            v_zs = [get_terrain_elevation(px, py, terrain) for px, py in poly]
+            min_gz = min(v_zs)
+            max_gz = max(v_zs)
+            ground_z = get_terrain_elevation(cx, cy, terrain)
+            base_z = round(min_gz - 1.5, 2)
+            roof_z = round(max_gz + height, 2)
+            flat_base_z = 0.0
+            flat_roof_z = round(height, 2)
+        else:
+            ground_z = 0.0
+            min_gz = 0.0
+            max_gz = 0.0
+            base_z = -1.5
+            roof_z = round(height, 2)
+            flat_base_z = 0.0
+            flat_roof_z = round(height, 2)
+
+        b_dict: Dict[str, Any] = {
+            "id": b_idx,
+            "osm_id": osm_id,
+            "type": tags.get("building", "yes"),
+            "name": tags.get("name", ""),
+            "height": height,
+            "ground_z": round(ground_z, 2),
+            "min_ground_z": round(min_gz, 2),
+            "max_ground_z": round(max_gz, 2),
+            "base_z": base_z,
+            "roof_z": roof_z,
+            "flat_base_z": flat_base_z,
+            "flat_roof_z": flat_roof_z,
+            "cx": cx,
+            "cy": cy,
+            "bbox": [round(pmin_x, 1), round(pmin_y, 1), round(pmax_x, 1), round(pmax_y, 1)],
+            "polygon": [[p[0], p[1]] for p in poly],
+        }
+        if holes:
+            b_dict["holes"] = [[[p[0], p[1]] for p in h] for h in holes if len(h) >= 3]
+        buildings.append(b_dict)
+        b_idx += 1
+
+    # 1) OSM Multipolygon Relation binaları (İEÜ C Blok, E Blok, Ege Park, Agora AVM vb.)
+    relation_member_way_ids: set[str] = set()
+    for rel in root.findall("relation"):
+        tags = {t.attrib["k"]: t.attrib["v"] for t in rel.findall("tag")}
+        if "building" not in tags:
+            continue
+        rel_id = rel.attrib.get("id", f"rel_{b_idx}")
+        outer_segs: List[List[Tuple[float, float]]] = []
+        inner_segs: List[List[Tuple[float, float]]] = []
+        for m in rel.findall("member"):
+            if m.attrib.get("type") != "way":
+                continue
+            ref = m.attrib.get("ref", "")
+            if ref not in way_pts_by_id:
+                continue
+            role = m.attrib.get("role", "outer")
+            relation_member_way_ids.add(ref)
+            if role == "inner":
+                inner_segs.append(way_pts_by_id[ref])
+            else:
+                outer_segs.append(way_pts_by_id[ref])
+
+        outer_rings = _stitch_rings(outer_segs)
+        inner_rings = _stitch_rings(inner_segs)
+        for r_idx, outer in enumerate(outer_rings):
+            # Bu outer halkanın içindeki inner delikleri eşleştir
+            matched_holes = [
+                h for h in inner_rings
+                if len(h) >= 3 and _point_in_polygon(h[0][0], h[0][1], [[p[0], p[1]] for p in outer])
+            ]
+            _add_building_poly(outer, tags, f"{rel_id}_{r_idx}", holes=matched_holes or None)
+
+    # 2) OSM Way binaları ve yolları
+    for way in all_ways:
+        tags = {t.attrib["k"]: t.attrib["v"] for t in way.findall("tag")}
+        wid = way.attrib.get("id", str(b_idx))
+        pts = way_pts_by_id.get(wid)
+        if not pts or len(pts) < 2:
             continue
 
         # Binalar
         if "building" in tags and len(pts) >= 4:
-            # Kapalı poligon son noktayı tekrar ediyorsa kırp
-            if pts[0] == pts[-1]:
-                poly = pts[:-1]
-            else:
-                poly = pts
-            if len(poly) < 3:
+            if wid in relation_member_way_ids:
                 continue
+            poly = pts[:-1] if pts[0] == pts[-1] else pts
+            _add_building_poly(poly, tags, wid)
 
-            xs = [p[0] for p in poly]
-            ys = [p[1] for p in poly]
-            pmin_x, pmax_x = min(xs), max(xs)
-            pmin_y, pmax_y = min(ys), max(ys)
-
-            # Aktif uçuş bölgesi dışında kalanları atla
-            if pmax_x < min_bx or pmin_x > max_bx or pmax_y < min_by or pmin_y > max_by:
-                continue
-
-            # Yer pedlerinin (DEPOT, CS1, CS2, SL1, SL2) tam üzerine binen yapıları temizle
-            blocks_ground_pad = any(
-                _point_near_polygon(gx, gy, pmin_x, pmin_y, pmax_x, pmax_y, 13.0)
-                for gx, gy in GROUND_PADS
-            )
-            if blocks_ground_pad:
-                continue
-
-            area = _polygon_area(poly)
-            if area < 18.0:
-                continue
-
-            way_id = way.attrib.get("id", str(b_idx))
-            height = _parse_osm_height(tags, way_id, area)
-
-            cx = round(sum(xs) / len(xs), 1)
-            cy = round(sum(ys) / len(ys), 1)
-
-            # Balçova DEM kotları: taban = arazi minimum köşe kotunun biraz altı (skirt), çatı = en yüksek zemin + bina yüksekliği
-            if terrain is not None:
-                v_zs = [get_terrain_elevation(px, py, terrain) for px, py in poly]
-                min_gz = min(v_zs)
-                max_gz = max(v_zs)
-                ground_z = get_terrain_elevation(cx, cy, terrain)
-                base_z = round(min_gz - 1.5, 2)
-                roof_z = round(max_gz + height, 2)
-                flat_base_z = 0.0
-                flat_roof_z = round(height, 2)
-            else:
-                ground_z = 0.0
-                min_gz = 0.0
-                max_gz = 0.0
-                base_z = -1.5
-                roof_z = round(height, 2)
-                flat_base_z = 0.0
-                flat_roof_z = round(height, 2)
-
-            # Havadaki hedeflerin tam altındaki binalar hedefi bloke etmesin (tz yerel yer üstü AGL)
-            for tx, ty, tz in AERIAL_TARGETS:
-                if _point_near_polygon(tx, ty, pmin_x, pmin_y, pmax_x, pmax_y, 8.0):
-                    capped = max(8.0, round(tz - 9.0, 1))
-                    if capped < height:
-                        height = capped
-                        roof_z = round(max_gz + height, 2)
-                        flat_roof_z = round(height, 2)
-
-            buildings.append(
-                {
-                    "id": b_idx,
-                    "osm_id": way_id,
-                    "type": tags.get("building", "yes"),
-                    "name": tags.get("name", ""),
-                    "height": height,
-                    "ground_z": round(ground_z, 2),
-                    "min_ground_z": round(min_gz, 2),
-                    "max_ground_z": round(max_gz, 2),
-                    "base_z": base_z,
-                    "roof_z": roof_z,
-                    "flat_base_z": flat_base_z,
-                    "flat_roof_z": flat_roof_z,
-                    "cx": cx,
-                    "cy": cy,
-                    "bbox": [round(pmin_x, 1), round(pmin_y, 1), round(pmax_x, 1), round(pmax_y, 1)],
-                    "polygon": [[p[0], p[1]] for p in poly],
-                }
-            )
-            b_idx += 1
-
-        # Yollar
+        # Yollar (segment bazlı kırpma — sınır dışına çıkıp geri giren yollarda bozulma olmaz)
         elif "highway" in tags:
             hw = tags["highway"]
             width = ROAD_WIDTHS.get(hw)
             if width is None:
                 continue
-            clipped = [
-                [p[0], p[1]]
-                for p in pts
-                if (min_bx - 40) <= p[0] <= (max_bx + 40) and (min_by - 40) <= p[1] <= (max_by + 40)
-            ]
-            if len(clipped) >= 2:
-                roads.append(
-                    {
-                        "type": hw,
-                        "width": width,
-                        "points": clipped,
-                    }
-                )
+            cur_seg: List[List[float]] = []
+            for p in pts:
+                in_box = (min_bx - 40) <= p[0] <= (max_bx + 40) and (min_by - 40) <= p[1] <= (max_by + 40)
+                if in_box:
+                    cur_seg.append([p[0], p[1]])
+                else:
+                    if len(cur_seg) >= 2:
+                        roads.append({"type": hw, "width": width, "points": cur_seg})
+                    cur_seg = []
+            if len(cur_seg) >= 2:
+                roads.append({"type": hw, "width": width, "points": cur_seg})
 
     terrain_payload = None
     if terrain is not None:
@@ -350,6 +433,39 @@ def is_clear_of_buildings(x: float, y: float, buildings: List[Dict[str, Any]], m
         if _dist_to_building(x, y, b) < margin:
             return False
     return True
+
+
+def find_nearest_clear_spot(
+    x: float,
+    y: float,
+    buildings: List[Dict[str, Any]],
+    min_margin: float = 16.0,
+    max_radius: float = 120.0,
+    avoid_points: Optional[List[Tuple[float, float]]] = None,
+    avoid_dist: float = 28.0,
+) -> Tuple[float, float]:
+    """(x, y) noktasına en yakın, tüm binalardan en az `min_margin` m ve `avoid_points`'ten `avoid_dist` m uzaktaki açık alanı bulur."""
+    def _is_valid(px: float, py: float) -> bool:
+        if buildings and not is_clear_of_buildings(px, py, buildings, margin=min_margin):
+            return False
+        if avoid_points:
+            for ax, ay in avoid_points:
+                if math.hypot(px - ax, py - ay) < avoid_dist:
+                    return False
+        return True
+
+    if _is_valid(x, y):
+        return round(x, 2), round(y, 2)
+
+    for r in range(4, int(max_radius) + 1, 4):
+        steps = max(16, int(2 * math.pi * r / 4.0))
+        for k in range(steps):
+            ang = (2.0 * math.pi * k) / steps
+            cx = x + r * math.cos(ang)
+            cy = y + r * math.sin(ang)
+            if _is_valid(cx, cy):
+                return round(cx, 2), round(cy, 2)
+    return round(x, 2), round(y, 2)
 
 
 def max_building_height_near(x: float, y: float, buildings: List[Dict[str, Any]], margin: float = 12.0) -> float:
