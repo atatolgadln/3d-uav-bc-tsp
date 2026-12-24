@@ -1,7 +1,0 @@
-pulp>=2.7.0,<4.0.0
-numpy>=1.26.0
-matplotlib>=3.7.0
-pymavlink>=2.4.40
-fastapi>=0.115.0
-uvicorn>=0.30.0
-websockets>=12.0
