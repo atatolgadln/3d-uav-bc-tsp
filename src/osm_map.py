@@ -15,6 +15,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from city_model import enrich, load_details
 from terrain import get_terrain_elevation, load_terrain_dem
 
 EARTH_RADIUS_M = 6_378_137.0
@@ -63,6 +64,25 @@ ROAD_WIDTHS: Dict[str, float] = {
     "cycleway": 2.2,
 }
 
+# Yer altı metro istasyonları: istasyon kutusu yüzeyde bina değildir; yalnızca OSM'deki giriş
+# kanopileri, asansörler ve üstündeki park modellenir. Geometri .osm dosyasından okunur.
+METRO_STATIONS: List[Dict[str, Any]] = [
+    {
+        "osm_id": "1235602573",
+        "name": "Çağdaş",
+        "opened": "2024",
+        "park": "1294920337",
+        "canopies": [  # (kanopi way, giriş düğümü, giriş no)
+            ("1294920341", "11853795992", "1"),
+            ("1294920342", "11802510987", "2"),
+        ],
+        "elevators": ["1276719823", "1276719824"],
+        "stairs": ["1276719821", "1270938060"],  # kanopi altındaki merdivenler (3D modelde)
+    },
+]
+METRO_CANOPY_HEIGHT_M = 5.4
+METRO_ELEVATOR_HEIGHT_M = 3.2
+
 _CACHED_MAP: Optional[Dict[str, Any]] = None
 
 
@@ -90,7 +110,8 @@ def _det_rand01(seed_str: str) -> float:
     return val / 0xFFFFFFFF
 
 
-def _parse_osm_height(tags: Dict[str, str], way_id: str, area: float) -> float:
+def _tagged_height(tags: Dict[str, str]) -> Optional[float]:
+    """OSM'de yazılı yükseklik veya kat sayısı (varsa)."""
     raw_h = tags.get("height") or tags.get("building:height")
     if raw_h:
         cleaned = raw_h.strip().lower().replace("m", "").replace(",", ".").strip()
@@ -109,6 +130,14 @@ def _parse_osm_height(tags: Dict[str, str], way_id: str, area: float) -> float:
                 return round(lv * 3.6 + 1.5, 1)
         except ValueError:
             pass
+    return None
+
+
+def _parse_osm_height(tags: Dict[str, str], way_id: str, area: float) -> float:
+    """OSM yüksekliği, yoksa geçici tahmin (city_model.refine_buildings uydu gölgesiyle değiştirir)."""
+    tagged = _tagged_height(tags)
+    if tagged is not None:
+        return tagged
 
     # Gerçekçi deterministik bina yüksekliği (Balçova / İEÜ kampüsü gerçek mimarisi)
     btype = tags.get("building", "yes").lower()
@@ -134,6 +163,43 @@ def _parse_osm_height(tags: Dict[str, str], way_id: str, area: float) -> float:
             base = 6.5 + r * 6.5    # Küçük yapılar / evler
 
     return round(base, 1)
+
+
+def _is_underground(tags: Dict[str, str]) -> bool:
+    """location=underground veya negatif layer etiketli yapılar yüzeyde yer kaplamaz."""
+    if tags.get("location") == "underground":
+        return True
+    try:
+        return float(tags.get("layer", "0")) < 0
+    except ValueError:
+        return False
+
+
+def _build_metro_stations(
+    way_pts: Dict[str, List[Tuple[float, float]]],
+    nodes: Dict[str, Tuple[float, float]],
+) -> List[Dict[str, Any]]:
+    """Metro istasyonlarının yüzeydeki parçalarını 3D model için yerel koordinatlarla döndürür."""
+    def ring(wid: str) -> List[List[float]]:
+        return [[p[0], p[1]] for p in way_pts[wid][:-1]]
+
+    stations: List[Dict[str, Any]] = []
+    for st in METRO_STATIONS:
+        need = [st["park"], *st["elevators"], *(c[0] for c in st["canopies"])]
+        if any(w not in way_pts for w in need) or any(c[1] not in nodes for c in st["canopies"]):
+            continue
+        stations.append({
+            "osm_id": st["osm_id"],
+            "name": st["name"],
+            "opened": st["opened"],
+            "park": ring(st["park"]),
+            "canopies": [
+                {"ref": ref, "entrance": list(nodes[nid]), "polygon": ring(wid)}
+                for wid, nid, ref in st["canopies"]
+            ],
+            "elevators": [ring(w) for w in st["elevators"]],
+        })
+    return stations
 
 
 def _stitch_rings(way_polylines: List[List[Tuple[float, float]]]) -> List[List[Tuple[float, float]]]:
@@ -237,6 +303,16 @@ def load_campus_map(
         if wid and len(pts) >= 2:
             way_pts_by_id[wid] = pts
 
+    metro_stations = _build_metro_stations(way_pts_by_id, nodes)
+    modeled = {m["osm_id"] for m in metro_stations}
+    metro_parts: Dict[str, Tuple[str, float]] = {}  # way id -> (model, yükseklik)
+    metro_stairs: set[str] = set()
+    for st in METRO_STATIONS:
+        if st["osm_id"] in modeled:
+            metro_parts.update({c[0]: ("metro_canopy", METRO_CANOPY_HEIGHT_M) for c in st["canopies"]})
+            metro_parts.update({w: ("metro_elevator", METRO_ELEVATOR_HEIGHT_M) for w in st["elevators"]})
+            metro_stairs.update(st["stairs"])
+
     b_idx = 0
 
     def _add_building_poly(
@@ -257,11 +333,16 @@ def load_campus_map(
         if pmax_x < min_bx or pmin_x > max_bx or pmax_y < min_by or pmin_y > max_by:
             return
 
+        part = metro_parts.get(osm_id)
         area = _polygon_area(poly)
-        if area < 12.0:
+        if area < 12.0 and part is None:
             return
 
-        height = _parse_osm_height(tags, osm_id, area)
+        if _is_underground(tags):
+            b_idx += 1  # diğer binaların id'leri (ve cephe renkleri) kaymasın
+            return
+
+        height = part[1] if part else _parse_osm_height(tags, osm_id, area)
         cx = round(sum(xs) / len(xs), 1)
         cy = round(sum(ys) / len(ys), 1)
 
@@ -301,6 +382,10 @@ def load_campus_map(
             "bbox": [round(pmin_x, 1), round(pmin_y, 1), round(pmax_x, 1), round(pmax_y, 1)],
             "polygon": [[p[0], p[1]] for p in poly],
         }
+        if _tagged_height(tags) is not None:
+            b_dict["tagged"] = True  # refine_buildings tüketir
+        if part:
+            b_dict["model"] = part[0]  # engel olarak kalır, görseli metro_station.js çizer
         if holes:
             b_dict["holes"] = [[[p[0], p[1]] for p in h] for h in holes if len(h) >= 3]
         buildings.append(b_dict)
@@ -308,6 +393,7 @@ def load_campus_map(
 
     # 1) OSM Multipolygon Relation binaları (İEÜ C Blok, E Blok, Ege Park, Agora AVM vb.)
     relation_member_way_ids: set[str] = set()
+    inner_way_ids: set[str] = set()
     for rel in root.findall("relation"):
         tags = {t.attrib["k"]: t.attrib["v"] for t in rel.findall("tag")}
         if "building" not in tags:
@@ -324,6 +410,7 @@ def load_campus_map(
             role = m.attrib.get("role", "outer")
             relation_member_way_ids.add(ref)
             if role == "inner":
+                inner_way_ids.add(ref)
                 inner_segs.append(way_pts_by_id[ref])
             else:
                 outer_segs.append(way_pts_by_id[ref])
@@ -339,18 +426,23 @@ def load_campus_map(
             _add_building_poly(outer, tags, f"{rel_id}_{r_idx}", holes=matched_holes or None)
 
     # 2) OSM Way binaları ve yolları
+    all_tagged: List[Tuple[str, Dict[str, str], List[Tuple[float, float]]]] = []
+    towers: List[Tuple[List[Tuple[float, float]], Dict[str, str], str]] = []
     for way in all_ways:
         tags = {t.attrib["k"]: t.attrib["v"] for t in way.findall("tag")}
         wid = way.attrib.get("id", str(b_idx))
         pts = way_pts_by_id.get(wid)
         if not pts or len(pts) < 2:
             continue
+        all_tagged.append((wid, tags, pts))
 
         # Binalar
         if "building" in tags and len(pts) >= 4:
-            if wid in relation_member_way_ids:
-                continue
             poly = pts[:-1] if pts[0] == pts[-1] else pts
+            if wid in relation_member_way_ids:
+                if wid in inner_way_ids:  # avlunun içindeki ayrı bina (Ramada kulesi)
+                    towers.append((poly, tags, wid))
+                continue
             _add_building_poly(poly, tags, wid)
 
         # Yollar (segment bazlı kırpma — sınır dışına çıkıp geri giren yollarda bozulma olmaz)
@@ -359,6 +451,15 @@ def load_campus_map(
             width = ROAD_WIDTHS.get(hw)
             if width is None:
                 continue
+            if wid in metro_stairs or tags.get("tunnel") == "yes":
+                continue
+            meta = {
+                "type": hw,
+                "width": width,
+                "name": tags.get("name", ""),
+                "oneway": tags.get("oneway") == "yes",
+                "bridge": tags.get("bridge") == "yes",
+            }
             cur_seg: List[List[float]] = []
             for p in pts:
                 in_box = (min_bx - 40) <= p[0] <= (max_bx + 40) and (min_by - 40) <= p[1] <= (max_by + 40)
@@ -366,10 +467,13 @@ def load_campus_map(
                     cur_seg.append([p[0], p[1]])
                 else:
                     if len(cur_seg) >= 2:
-                        roads.append({"type": hw, "width": width, "points": cur_seg})
+                        roads.append({**meta, "points": cur_seg})
                     cur_seg = []
             if len(cur_seg) >= 2:
-                roads.append({"type": hw, "width": width, "points": cur_seg})
+                roads.append({**meta, "points": cur_seg})
+
+    for poly, tags, wid in towers:  # en sonda: diğer binaların id'leri değişmesin
+        _add_building_poly(poly, tags, wid)
 
     terrain_payload = None
     if terrain is not None:
@@ -382,8 +486,19 @@ def load_campus_map(
         "road_count": len(roads),
         "buildings": buildings,
         "roads": roads,
+        "metro_stations": metro_stations,
         "terrain": terrain_payload,
     }
+    enrich(
+        _CACHED_MAP,
+        load_details(osm_path.parent / "balcova_details.json"),
+        root,
+        nodes,
+        all_tagged,
+        MAP_BOUNDS,
+        GROUND_PADS,
+        b_idx,
+    )
     return _CACHED_MAP
 
 

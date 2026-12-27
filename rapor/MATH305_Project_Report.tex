@@ -1,0 +1,465 @@
+% Version 2025.12.24 .(Thanks to Prof. Dr. Femin Yalçın. This is derived from the template she created.)
+\documentclass[reqno,a4paper,twoside]{amsart}
+
+%\usepackage[latin5]{inputenc}	%  If you prefer iso-8859-9 encoding, then choose this package instead of utf8
+\usepackage[utf8]{inputenc}	%  With these two packages,
+\usepackage[T1]{fontenc}	%  you may use Turkish characters!
+%
+%
+% Remark: Input Encoding is controlled by the Operating System (i.e., Windows for most of you). Utf-8 is a modern and universal encoding system. If you use the final portable version, then there should not be a problem, as it is pre-configured to use utf8, but if you use your own system, then please check your own encoding system (from your favorite editor). The simplest solution can be a trial-and-error method for the two options provided above. If you get errors for both options, then use TeX accents as commands and do not use non-standard-Latin characters.
+%
+%
+
+\usepackage{graphicx,fancyhdr,mathptmx,wrapfig}
+
+\setcounter{page}{1}
+
+\pagestyle{fancy}
+\fancyhead{}
+\fancyhead[LE,RO]{{\small\thepage}}
+\fancyhead[LO,RE]{{\small PDM-2011/1}}
+\fancyhead[CO]{\small\scshape\rightmark}  % \nouppercase do not work here (short-title)! Looking for a workaround.
+\fancyhead[CE]{\small\scshape\leftmark}    % For consistency, both uses \scshape (no problem with \leftmark short-author) for now.
+\fancyfoot{}
+\renewcommand{\headrulewidth}{0pt}
+
+\theoremstyle{plain}
+\newtheorem{theorem}{Theorem}
+\newtheorem{corollary}[theorem]{Corollary}
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{proposition}[theorem]{Proposition}
+
+\theoremstyle{definition}
+\newtheorem{definition}[theorem]{Definition}
+\newtheorem{example}[theorem]{Example}
+\newtheorem{remark}{Remark}
+
+\numberwithin{equation}{section}
+
+% --- Readable notation (same names as in the presentation) ---
+\newcommand{\fly}{\mathit{fly}}
+\newcommand{\visit}{\mathit{visit}}
+\newcommand{\charge}{\mathit{charge}}
+\newcommand{\load}{\mathit{load}}
+\newcommand{\batt}{\mathit{battery}}
+\newcommand{\order}{\mathit{order}}
+\newcommand{\energy}{\mathit{energy}}
+\newcommand{\weight}{\mathit{weight}}
+\newcommand{\totalload}{\mathit{totalWeight}}
+\newcommand{\dist}{\mathit{distance}}
+\newcommand{\climb}{\mathit{climb}}
+\newcommand{\descent}{\mathit{descent}}
+\newcommand{\stops}{\mathrm{Stops}}
+\newcommand{\finishes}{\mathrm{Ends}}
+% Plain-language explanation printed under an equation
+\newcommand{\means}[1]{\par\noindent\emph{In words:} #1\par}
+
+\begin{document}
+\title[3D UAV BC-TSP Routing]{Optimization of UAV Routing via a 3D Battery-Constrained Traveling Salesman Problem with Recharging and Safety Fallback}
+\author[Dulun]{Ata Tolga Dulun}
+\author[Toker]{Devrim O\u{g}ul Toker}
+\thanks{The project's advisor is Prof. Dr. G\"{o}zde Yazg{\i} T\"{u}t\"{u}nc\"{u}.}
+\address{% leave the address as is!
+Izmir University of Economics,
+Department of Mathematics,
+35330\, Izmir, Turkey}
+\email{ata.dulun@std.ieu.edu.tr}
+\email{devrimtokerr@gmail.com}
+\date{December 23, 2026}
+%
+% SubjClass can be obtained from AMS: http://www.ams.org/msc
+%
+\subjclass[2000]{Primary 90C11, 90B06. Secondary 90C35, 90B80.}
+\keywords{Unmanned aerial vehicles, Battery-constrained TSP, Mixed-integer linear programming, Miller--Tucker--Zemlin constraints, 3D routing optimization.}
+
+\begin{abstract}
+Unmanned Aerial Vehicles (UAVs) are increasingly deployed in civil logistics, parcel delivery, and aerial surveillance, yet their operational range remains severely constrained by onboard battery capacity, carried parcel weight, and altitude-dependent energy expenditure. In this project, we formulate and solve a 3D Battery-Constrained Traveling Salesman Problem (3D BC-TSP) as a Mixed-Integer Linear Program (MILP). Unlike classical planar TSP models, our formulation incorporates an asymmetric 3D energy model where climbing consumes significantly more energy than horizontal flight or descent, integrates linearized payload-dependent energy consumption where the UAV becomes lighter after each parcel delivery, supports multi-visit intermediate charging stations via node cloning, and embeds a three-tier safety fallback mechanism (full mission, partial return-to-launch, and emergency safe landing). Implemented in Python using PuLP and the CBC branch-and-cut solver, the model is validated across four operational scenarios (both empty-weight and payload-coupled), a battery-capacity sensitivity sweep, and scalability benchmarks for $n \in \{4,6,8,10,12\}$ targets, achieving up to $45.0\%$ energy savings over unoptimized sequential routes. Finally, the optimization engine is integrated into a real-world 3D web drone simulator built over $1{,}466$ OpenStreetMap buildings around the Izmir University of Economics campus in Bal\c{c}ova, where the optimal route saves $33.3\%$ of the planned energy in the direct-tour scenario. The simulator provides 6-DOF flight dynamics, a dual Optimal-vs.-Naive race mode carrying identical parcel payloads, autonomous 7-ray LiDAR obstacle avoidance, and QGroundControl MAVLink export.
+\end{abstract}
+
+\maketitle
+\thispagestyle{empty}
+
+\section{Introduction}
+Unmanned Aerial Vehicles (UAVs) have emerged as versatile platforms for last-mile parcel delivery, infrastructure inspection, and emergency response \cite{paper:otto2018,paper:macrina2020}. Despite their agility and independence from ground road networks, the practical deployment of multi-rotor UAVs is fundamentally limited by finite onboard battery capacity. Planning a flight path that visits a predetermined set of three-dimensional (3D) waypoints without mid-flight battery depletion is therefore a central problem in aerial operations research.
+
+Classical two-dimensional Traveling Salesman Problem (2D TSP) formulations are insufficient for realistic UAV routing for four main reasons:
+\begin{enumerate}
+\item \emph{Asymmetric 3D Energy Expenditure:} Ascending against gravity requires substantially higher power per meter than horizontal cruising or descending, rendering edge costs asymmetric (flying from $i$ to $j$ and from $j$ to $i$ can cost different amounts).
+\item \emph{Strict Battery Limits:} Every flight leg must respect the maximum battery capacity $B_{\mathrm{full}}$ and maintain a mandatory safety reserve $B_{\mathrm{safe}}$.
+\item \emph{Intermediate Recharging:} Longer missions require visiting ground charging stations, potentially more than once during a single tour.
+\item \emph{Operational Safety under Infeasibility:} When battery capacity is insufficient to complete all targets, a practical controller must gracefully degrade to a partial tour with Return-to-Launch (RTL) or divert to an emergency Safe Landing Zone rather than returning an infeasible status.
+\end{enumerate}
+
+To address these requirements, we develop a comprehensive 3D BC-TSP Mixed-Integer Linear Programming (MILP) model and bridge it with a real-world 3D flight simulation environment. The remainder of this paper is organized as follows. Section~2 introduces the asymmetric 3D energy model and directed network structure. Section~3 presents the MILP decision variables, objective function, hierarchical safety logic, and constraints. Section~4 reports computational experiments, battery sensitivity thresholds, and scalability benchmarks. Section~5 describes the real-world 3D web simulator and QGroundControl integration, and Section~6 concludes the study.
+
+\section{3D Energy Model and Network Structure}
+Let $G = (V, A)$ denote a directed graph representing the 3D mission airspace, where each node $i \in V$ has a three-dimensional coordinate $p_i = (x_i, y_i, z_i) \in \mathbb{R}^3$ measured in meters. To keep the model easy to read, variables and data have descriptive names instead of single letters, and the subscript $ij$ always means \emph{from $i$ to $j$}.
+
+\subsection{Node Sets and Charger Cloning}
+The vertex set $V$ is partitioned into the following disjoint subsets:
+\begin{itemize}
+\item $\mathrm{START}$: the initial 3D position of the UAV (typically the depot, or an airborne position in mid-flight emergency scenarios),
+\item $\mathrm{DEPOT}$: the preferred end of the mission, at $(0,0,0)$,
+\item $T = \{T_1, \dots, T_n\}$: the set of 3D mission \textbf{t}arget nodes,
+\item $C$: the set of \textbf{c}harger copies; to allow each physical charging station to be visited up to $K$ times (here $K=2$) while every node is still entered at most once, each station is duplicated into $K$ copies,
+\item $S = \{\mathrm{SL}_1, \mathrm{SL}_2\}$: the set of ground-level emergency \textbf{s}afe landing zones ($z=0$).
+\end{itemize}
+The places the UAV may pass through are $\stops = T \cup C$, the places where the mission may finish are $\finishes = \{\mathrm{DEPOT}\} \cup S$, and $V = \{\mathrm{START}\} \cup \stops \cup \finishes$.
+
+The directed arc set $A$ consists of all allowed flight legs $(i,j)$: from $\mathrm{START}$ to $\stops \cup \finishes$, from each target $i \in T$ to $(\stops \cup \finishes) \setminus \{i\}$, and from each charger copy $c \in C$ to $T \cup \finishes$ as well as to copies of \emph{different} physical charging stations (preventing redundant consecutive visits to the same physical station). All sums below run over allowed legs only.
+
+\subsection{Asymmetric 3D and Payload-Dependent Energy Consumption}
+For any leg $(i,j) \in A$, let $\dist_{ij} = \sqrt{(x_j - x_i)^2 + (y_j - y_i)^2}$ be the horizontal distance, $\climb_{ij} = \max(0, z_j - z_i)$ the height gained, and $\descent_{ij} = \max(0, z_i - z_j)$ the height lost. The energy used by an empty UAV is
+\begin{equation}\label{eq:energy}
+\energy_{ij} = 0.05\,\dist_{ij} + 0.15\,\climb_{ij} + 0.03\,\descent_{ij}.
+\end{equation}
+\means{the horizontal, upward and downward meters are added up, each with its own price in energy units per meter.}
+Climbing is three times as expensive as level flight and five times as expensive as descending, so $\energy_{ij} \neq \energy_{ji}$ whenever $z_i \neq z_j$.
+
+In parcel-delivery missions, each target $i \in T$ receives a parcel of mass $\weight_i \ge 0$ (in kg). Carrying heavier cargo increases rotor thrust and battery draw, whereas dropping parcels one by one lightens the UAV and reduces the energy used on later legs. If $\load_{ij} \ge 0$ is the total payload (kg) on board during leg $(i,j)$, the energy used on a flown leg is
+\begin{equation}\label{eq:energy_payload}
+\energy_{ij}\,\bigl(1 + 0.10\,\load_{ij}\bigr).
+\end{equation}
+\means{every kilogram on board adds $10\%$ to the energy of that leg.}
+For example, a level leg of $200\text{ m}$ costs $10$ units when the UAV is empty and $10\,(1 + 0.10\cdot 4) = 14$ units with $4\text{ kg}$ on board.
+
+\section{Mathematical Formulation (3D BC-TSP MILP)}
+We formulate the 3D UAV routing problem as an exact MILP.
+
+\subsection{Decision Variables and Parameters}
+Table~\ref{tab:notation} lists the notation. The first six rows are decided by the solver; the remaining rows are known in advance.
+
+\begin{table}[h]
+\centering
+\caption{Decision variables (top) and given data (bottom).}
+\label{tab:notation}
+\small
+\begin{tabular}{lll}
+\hline
+\textbf{Name} & \textbf{Values} & \textbf{Meaning} \\
+\hline
+$\fly_{ij}$ & $0$ or $1$ & $1$ if the UAV flies directly from $i$ to $j$ \\
+$\visit_i$ & $0$ or $1$ & $1$ if target $i \in T$ is visited, $0$ if it is skipped \\
+$\charge_c$ & $0$ or $1$ & $1$ if charger copy $c \in C$ is used \\
+$\load_{ij}$ & $[0, \totalload]$ & Parcel payload (kg) on board from $i$ to $j$ \\
+$\batt_i$ & $[B_{\mathrm{safe}}, B_{\mathrm{full}}]$ & Battery left on \emph{arrival} at node $i$ \\
+$\order_i$ & $[1, |\stops|]$ & Position of stop $i \in \stops$ in the tour \\
+\hline
+$\energy_{ij}$ & units & Energy used from $i$ to $j$ by an empty UAV \\
+$\weight_i$ & kg & Mass of the parcel for target $i$ \\
+$\totalload$ & kg & Total mass of all parcels, $\sum_{i \in T} \weight_i$ \\
+$B_{\mathrm{full}}$ & units & Battery capacity \\
+$B_{\mathrm{start}}$ & units & Battery at the start (default $B_{\mathrm{full}}$) \\
+$B_{\mathrm{safe}}$ & units & Safety reserve that is never used (default $5.0$) \\
+\hline
+\end{tabular}
+\end{table}
+
+For $n=5$ targets, two chargers with two copies each, and two safe landing zones, the model has $107$ $\fly$, $107$ $\load$, $9$ $\visit$ and $\charge$, and $22$ $\batt$ and $\order$ variables.
+
+\subsection{Objective Function and Hierarchical Safety Logic}
+The objective adds three penalties to the flight energy:
+\begin{equation}\label{eq:obj}
+\begin{split}
+\min Z ={}& \underbrace{\sum_{(i,j)\in A} \energy_{ij}\bigl(\fly_{ij} + 0.10\,\load_{ij}\bigr)}_{\text{flight energy}}
+ + \underbrace{5 \sum_{c\in C} \charge_c}_{\text{charging stops}} \\
+&+ \underbrace{10{,}000 \sum_{i\in T} (1 - \visit_i)}_{\text{skipped targets}}
+ + \underbrace{100{,}000 \sum_{s\in S} \sum_{i:(i,s)\in A} \fly_{is}}_{\text{emergency landing}}.
+\end{split}
+\end{equation}
+\means{use as little energy as possible, but pay a penalty for every charging stop, every skipped target, and an emergency landing.}
+Because $\load_{ij} = 0$ whenever $\fly_{ij} = 0$, the first sum equals \eqref{eq:energy_payload} on every flown leg and zero elsewhere, without multiplying two variables.
+
+\begin{proposition}\label{prop:hierarchy}
+Suppose $n \le 9$ and that the flight energy and charging cost of every feasible route total less than $10{,}000$. Then any optimal solution to \eqref{eq:obj}
+(i) returns to $\mathrm{DEPOT}$ whenever a feasible route to $\mathrm{DEPOT}$ exists, and lands in a safe zone only otherwise;
+(ii) visits the largest possible number of targets for that type of ending; and
+(iii) among those routes, minimizes the flight energy plus $5$ units per charging stop.
+\end{proposition}
+
+\begin{proof}
+(i) A route that ends at $\mathrm{DEPOT}$ costs less than $10{,}000\,n + 10{,}000 \le 100{,}000$, even if it skips every target, while an emergency landing alone costs $100{,}000$.
+(ii) For a fixed type of ending, visiting one more target lowers the penalty by $10{,}000$, which is more than the largest possible change in flight energy and charging cost.
+(iii) Once the ending and the number of visited targets are fixed, only the first two terms of \eqref{eq:obj} can still change.
+\end{proof}
+
+\begin{remark}
+The assumption on the energy holds in all our scenarios. A route uses at most $|C|$ charger copies, so it consumes at most $(|C|+1)\,B_{\mathrm{full}}$ units. For $|C| = 4$ and $B_{\mathrm{full}} \le 150$, this gives at most $750$ units of energy and $20$ units of charging cost. The charging penalty does \emph{not} dominate the flight energy, since a single leg can use about $48$ units; it acts as a fixed cost per stop. For $n \ge 10$, the emergency penalty should be increased above $10{,}000\,(n+1)$ to keep property (i).
+\end{remark}
+
+\subsection{Model Constraints}
+The feasible region is defined by eight constraint groups.
+
+\medskip\noindent\textbf{(C1) Leave the start once:}
+\begin{equation}\label{eq:c1}
+\sum_{j \in \stops \cup \finishes} \fly_{\mathrm{START}, j} = 1.
+\end{equation}
+\means{exactly one leg leaves the start.}
+
+\medskip\noindent\textbf{(C2) Finish once (depot or safe landing zone):}
+\begin{equation}\label{eq:c2}
+\sum_{j \in \finishes} \sum_{i : (i,j) \in A} \fly_{ij} = 1.
+\end{equation}
+\means{exactly one leg ends at the depot or at a safe zone.}
+
+\medskip\noindent\textbf{(C3) Arrive at and leave each visited target ($\forall i \in T$):}
+\begin{equation}\label{eq:c3}
+\sum_{j:(j,i)\in A} \fly_{ji} = \visit_i, \qquad \sum_{j:(i,j)\in A} \fly_{ij} = \visit_i.
+\end{equation}
+\means{a visited target has one leg in and one leg out; a skipped target has none.}
+
+\medskip\noindent\textbf{(C4) Arrive at and leave each used charger ($\forall c \in C$):}
+\begin{equation}\label{eq:c4}
+\sum_{j:(j,c)\in A} \fly_{jc} = \charge_c, \qquad \sum_{j:(c,j)\in A} \fly_{cj} = \charge_c.
+\end{equation}
+\means{a used charger copy has one leg in and one leg out; an unused copy has none.}
+
+\medskip\noindent\textbf{(C5) Battery after the start or a target ($\forall (i,j) \in A,\ i \in \{\mathrm{START}\} \cup T$):}
+\begin{align}
+\batt_j &\le \batt_i - \energy_{ij}(1 + 0.10\,\load_{ij}) + M_{ij}(1 - \fly_{ij}), \label{eq:c5a} \\
+\batt_j &\ge \batt_i - \energy_{ij}(1 + 0.10\,\load_{ij}) - M_{ij}(1 - \fly_{ij}), \label{eq:c5b}
+\end{align}
+where $M_{ij} = B_{\mathrm{full}} + \energy_{ij}(1 + 0.10\,\totalload)$ is a Big-$M$ constant.
+\means{if the leg is flown, the battery on arrival equals the battery before the leg minus the energy used on the leg. If it is not flown, $M_{ij}$ switches both inequalities off.}
+
+\medskip\noindent\textbf{(C6) Battery after a charger ($\forall (c,j) \in A,\ c \in C$):}
+\begin{align}
+\batt_j &\le B_{\mathrm{full}} - \energy_{cj}(1 + 0.10\,\load_{cj}) + M_{cj}(1 - \fly_{cj}), \label{eq:c6a} \\
+\batt_j &\ge B_{\mathrm{full}} - \energy_{cj}(1 + 0.10\,\load_{cj}) - M_{cj}(1 - \fly_{cj}), \label{eq:c6b}
+\end{align}
+with $M_{cj}$ defined as in (C5).
+\means{the UAV leaves every charger with a full battery.}
+
+\medskip\noindent\textbf{(C7) No separate loops ($\forall (i,j) \in A,\ i,j \in \stops$):}
+\begin{equation}\label{eq:c7}
+\order_j \ge \order_i + 1 - |\stops|\,(1 - \fly_{ij}), \qquad 1 \le \order_i \le |\stops|.
+\end{equation}
+\means{if the UAV flies from $i$ to $j$, then $j$ has a higher position in the tour, so the route cannot circle back and form a loop cut off from the depot.}
+These are the classical Miller--Tucker--Zemlin (MTZ) inequalities \cite{paper:mtz1960}, extended to all stops. They eliminate both target-only subtours and disconnected charger-to-charger loops.
+
+\medskip\noindent\textbf{(C8) Parcels on board:}
+\begin{align}
+0 \le \load_{ij} &\le \totalload\cdot \fly_{ij}, \qquad \forall (i,j) \in A, \label{eq:c8a} \\
+\sum_{j:(\mathrm{START},j)\in A} \load_{\mathrm{START},j} &= \sum_{i\in T} \weight_i\, \visit_i, \label{eq:c8b} \\
+\sum_{j:(j,i)\in A} \load_{ji} - \sum_{j:(i,j)\in A} \load_{ij} &= \weight_i\, \visit_i, \qquad \forall i \in T, \label{eq:c8c} \\
+\sum_{j:(j,c)\in A} \load_{jc} - \sum_{j:(c,j)\in A} \load_{cj} &= 0, \qquad \forall c \in C, \label{eq:c8d} \\
+\sum_{(i,j)\in A : j\in \finishes} \load_{ij} &= 0. \label{eq:c8e}
+\end{align}
+\means{parcels travel only on legs that are flown \eqref{eq:c8a}; the UAV takes off with exactly the parcels it will deliver \eqref{eq:c8b}; at each visited target the load drops by the weight of that parcel \eqref{eq:c8c}; charging does not change the load \eqref{eq:c8d}; and the UAV finishes with no parcels left \eqref{eq:c8e}.}
+
+\medskip\noindent\textbf{Battery limits and integrality:}
+\begin{equation}\label{eq:bounds}
+\begin{gathered}
+\batt_{\mathrm{START}} = B_{\mathrm{start}}, \qquad B_{\mathrm{safe}} \le \batt_i \le B_{\mathrm{full}}\ (\forall i \neq \mathrm{START}), \\
+\fly_{ij},\ \visit_i,\ \charge_c \in \{0,1\}.
+\end{gathered}
+\end{equation}
+\means{the battery never drops below the safety reserve.}
+
+\section{Computational Results and Sensitivity Analysis}
+The MILP model \eqref{eq:obj}--\eqref{eq:bounds} was implemented in Python using the PuLP modeling library \cite{paper:pulp2011} and solved with the open-source CBC (COIN-OR Branch-and-Cut) solver. The $n=5$ scenarios and the battery sweep were solved to global optimality; the scalability runs used a time limit of $25\text{ s}$ per instance.
+
+\subsection{Operational Scenario Validation}
+Using a 3D test network with $n=5$ targets (altitudes $35\text{--}90\text{ m}$), $2$ charging stations ($\mathrm{CS}_1, \mathrm{CS}_2$ with $K=2$ copies each), and $2$ safe landing zones ($\mathrm{SL}_1, \mathrm{SL}_2$)—detailed in Appendix~\ref{app:coords}—four distinct operational scenarios were evaluated. Table~\ref{tab:scenarios} summarizes the exact optimal results.
+
+\begin{table}[h]
+\centering
+\caption{Exact MILP optimal solutions across the four operational scenarios, empty UAV ($B_{\mathrm{safe}}=5.0$ for Scenarios 1--3; $B_{\mathrm{safe}}=2.0$ for Scenario 4).}
+\label{tab:scenarios}
+\small
+\begin{tabular}{lccccc}
+\hline
+\textbf{Scenario} & $B_{\mathrm{full}} / B_{\mathrm{start}}$ & \textbf{Targets} & \textbf{Charges} & \textbf{Energy} & \textbf{Outcome} \\
+\hline
+1. Direct Full Tour & $150 / 150$ & $5/5$ & $0$ & $97.15$ & Depot RTL ($52.85$ left) \\
+2. Recharged Tour & $65 / 65$ & $5/5$ & $2$ & $122.88$ & Depot RTL ($6.78$ left) \\
+3. Partial + RTL & $35 / 35$ & $3/5$ & $4$ & $121.29$ & Depot RTL ($8.14$ left) \\
+4. Critical Battery & $65 / 12$ & $0/2$ & $0$ & $3.52$ & Safe Land $\mathrm{SL}_2$ ($8.48$ left) \\
+\hline
+\end{tabular}
+\end{table}
+
+In Scenario~1, the empty-weight UAV completes the global minimum tour ($\mathrm{START} \to T_5 \to T_4 \to T_3 \to T_2 \to T_1 \to \mathrm{DEPOT}$) using $97.15$ energy units without recharging. When parcel weights totaling $4.0\text{ kg}$ ($0.5, 1.0, 1.2, 0.4, 0.9\text{ kg}$ for $T_1, \dots, T_5$) are enabled, the optimal tour \emph{reverses direction} to $\mathrm{START} \to T_1 \to T_2 \to T_3 \to T_4 \to T_5 \to \mathrm{DEPOT}$ ($117.36$ units): shedding the heaviest parcels ($T_2, T_3$) earlier reduces energy draw on the remaining legs and return flight ($0\text{ kg}$). Under $B_{\mathrm{full}}=65$ (Scenario~2), the loaded UAV completes all $5$ targets via two intermediate charges ($\mathrm{CS}_1, \mathrm{CS}_2$, $150.43$ units vs.\ $122.88$ empty). When $B_{\mathrm{full}}=35$ (Scenario~3), full coverage becomes infeasible, so the model gracefully visits a feasible subset ($3/5$ empty; $1/5$ loaded with $0.5\text{ kg}$ for $29.67$ units) and returns safely to the depot. Finally, in Scenario~4, an airborne UAV at $(490, 420, 80\text{ m})$ with critical battery $B_{\mathrm{start}}=12$ immediately descends to $\mathrm{SL}_2$ consuming only $3.52$ units.
+
+\subsection{Battery Capacity Sensitivity Analysis}
+To identify exact operational thresholds, we swept $B_{\mathrm{full}}$ from $25$ to $150$ energy units on the $n=5$ network. As shown in Figure~\ref{fig:sens_batt}, three distinct operational regimes emerge:
+\begin{itemize}
+\item \emph{Partial Tour Regime ($B_{\mathrm{full}} < 45$):} Full coverage is infeasible; visited targets increase monotonically from $0/5$ ($B_{\mathrm{full}}=25$) to $4/5$ ($B_{\mathrm{full}}=40$) with guaranteed Depot RTL.
+\item \emph{Recharged Full Tour Regime ($45 \le B_{\mathrm{full}} < 110$):} All $5$ targets are visited using $4$ down to $1$ charging stops, while total detour energy decreases from $157.24$ to $107.21$ units.
+\item \emph{Direct Full Tour Regime ($B_{\mathrm{full}} \ge 110$):} No recharging is needed and total energy stabilizes at the global minimum of $97.15$ units.
+\end{itemize}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.98\textwidth]{outputs/sensitivity_battery.png}
+\caption{Battery capacity sensitivity analysis ($B_{\mathrm{full}} \in [25, 150]$), showing mission feasibility thresholds, charging stop frequency, and total 3D energy expenditure.}
+\label{fig:sens_batt}
+\end{figure}
+
+\subsection{Scalability and Optimization Gain Benchmarks}
+We further evaluated solver runtime and energy efficiency across $n \in \{4, 6, 8, 10, 12\}$ randomly generated 3D targets (averaged over $3$ random seeds per $n$), comparing the MILP with a Greedy Nearest Neighbor heuristic and an unoptimized Naive Sequential (FIFO) baseline. The results are reported in Table~\ref{tab:scalability} and Figure~\ref{fig:sens_scale}.
+
+\begin{table}[h]
+\centering
+\caption{Scalability and average 3D energy comparison across $n \in \{4,6,8,10,12\}$ targets (3-seed mean). $^{\dagger}$Best route found within the $25\text{ s}$ time limit; not proven optimal.}
+\label{tab:scalability}
+\small
+\begin{tabular}{cccccc}
+\hline
+$n$ & \textbf{Solve Time (s)} & \textbf{MILP} & \textbf{Nearest Neighbor} & \textbf{Naive FIFO} & \textbf{Saving vs. Naive} \\
+\hline
+4  & $0.39$  & $86.47$  & $90.39$  & $100.90$ & $14.3\%$ \\
+6  & $0.98$  & $100.40$ & $103.47$ & $141.03$ & $28.8\%$ \\
+8  & $6.00$  & $107.64$ & $111.28$ & $173.47$ & $37.9\%$ \\
+10 & $22.86$ & $127.27^{\dagger}$ & $134.04$ & $204.22$ & $37.7\%$ \\
+12 & $24.78$ & $131.02^{\dagger}$ & $142.53$ & $238.25$ & $45.0\%$ \\
+\hline
+\end{tabular}
+\end{table}
+
+The MILP solutions are globally optimal for all instances with $n \le 8$, with mean solve times of $6\text{ s}$ or less. For $n = 10$ and $n = 12$, runs reach the $25\text{ s}$ time limit, so the table reports the best route found. We checked these values with an exact Held--Karp dynamic program \cite{paper:heldkarp1962}. This is possible because the battery capacity in these instances ($180$ units or more) covers the whole tour, so no charging is needed and the problem reduces to an asymmetric TSP. The exact mean optima are $125.54$ units for $n=10$ and $127.73$ units for $n=12$, so the MILP routes are $1.4\%$ and $2.6\%$ above the optimum, respectively.
+
+Overall, the MILP routes reduce total energy consumption by $14.3\%$ ($n=4$) up to $45.0\%$ ($n=12$) compared to unoptimized FIFO routing, and by a further $3.0\%\text{--}8.1\%$ compared to the greedy nearest-neighbor heuristic.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.98\textwidth]{outputs/sensitivity_scalability.png}
+\caption{Solver scalability (CBC runtime, log scale; dashed line: $25$~s limit) and average 3D energy comparison between Naive FIFO, Greedy Nearest Neighbor, and the best MILP routes.}
+\label{fig:sens_scale}
+\end{figure}
+
+\section{Real-World 3D Web Simulation and QGroundControl Integration}
+To validate our mathematical routes in a realistic urban airspace, we built an end-to-end 3D Web Drone Simulator combining a FastAPI backend (\texttt{sim3d\_server.py}), an OpenStreetMap parser (\texttt{osm\_map.py}), and a Three.js client (\texttt{app.js}, \texttt{flight\_engine.js}).
+\begin{itemize}
+\item \textbf{Real 3D Campus Environment:} From \texttt{ieu\_campus\_3d.osm} (Izmir University of Economics / Bal\c{c}ova), $1{,}466$ building footprints and $261$ road segments ($86$ named streets) are extracted and rendered as merged \texttt{BufferGeometry} meshes. A map-aware scenario generator automatically places charging and safe landing pads on open ground and target waypoints on building rooftops.
+\item \textbf{6-DOF Flight Physics and LiDAR Avoidance:} The UAV executes acceleration, approach braking, roll/pitch attitude dynamics, and wind turbulence while running a 7-ray forward LiDAR scanner with roof-clearance detection. When a building obstructs the MILP segment, the drone autonomously executes \texttt{CLIMB OVER} or \texttt{DODGE LEFT/RIGHT} maneuvers. No collision occurred in $26$ simulated test flights on the rebuilt map.
+\item \textbf{Live Optimal vs.\ Naive Dual Race (Identical Payloads) and Failsafe:} Both the MILP-optimal UAV and the unoptimized Naive UAV depart with identical parcel weights and shed each target's package upon delivery, dynamically reducing their battery consumption rate as they lighten. Users can race both drones simultaneously, monitor live battery and payload drain, and observe active failsafe behavior ($<12\%$ triggers automatic diversion to the nearest charging or safe landing pad; $0\%$ cuts horizontal thrust and lands safely).
+\item \textbf{QGroundControl v5 / MAVLink Support:} Optimal 3D routes are also exported to standard \texttt{.plan} and \texttt{.waypoints} formats (\texttt{qgc\_export.py}) and streamed live to QGroundControl v5 via \texttt{pymavlink}.
+\end{itemize}
+
+\subsection{Rebuilt Map and Route Results}
+Figure~\ref{fig:map} shows the current map. Building footprints, streets, and street names come from OpenStreetMap, and the terrain slope comes from a digital elevation model. OpenStreetMap contains almost no height data for this area, so building heights are \emph{estimates}: $496$ were derived from shadows in satellite imagery and $964$ from neighboring buildings.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.98\textwidth]{outputs/balcova_overview.jpg}
+\caption{Rebuilt 3D map of Bal\c{c}ova, looking north-east from the IEU campus.}
+\label{fig:map}
+\end{figure}
+
+Table~\ref{tab:simresults} compares the planned routes on this map. The naive route serves all five targets in the order $T_4 \to T_2 \to T_5 \to T_3 \to T_1$. The targets are numbered around the area, so their input order is already close to optimal. For this reason, the simulator tries a few fixed alternative orders and uses the most expensive one as the unoptimized baseline.
+
+\begin{table}[h]
+\centering
+\caption{Planned route energy on the Bal\c{c}ova map (without payload, including terrain and rooftop clearance).}
+\label{tab:simresults}
+\small
+\begin{tabular}{lccccc}
+\hline
+\textbf{Scenario} & $B_{\mathrm{full}} / B_{\mathrm{start}}$ & \textbf{Targets} & \textbf{Optimal} & \textbf{Naive} & \textbf{Saving} \\
+\hline
+1. Direct Full Tour & $185 / 185$ & $5/5$ & $88.41$ & $132.51$ & $33.3\%$ \\
+2. Recharged Tour & $80 / 80$ & $5/5$ & $108.06$ & $132.51$ & $18.5\%$ \\
+3. Partial + RTL & $55 / 55$ & $3/5$ & $80.49$ & --- & --- \\
+4. Critical Battery & $65 / 12$ & --- & $5.46$ & --- & --- \\
+\hline
+\end{tabular}
+\end{table}
+
+The optimal route saves $33.3\%$ in Scenario~1 (Figure~\ref{fig:routes}) and still saves $18.5\%$ in Scenario~2 after two charging detours. No saving is reported for Scenarios~3 and~4, because these missions skip targets for safety and cannot be compared fairly with a naive tour of all five targets. The values differ from Table~\ref{tab:scenarios} because the simulator uses real terrain, rooftop targets, and different battery capacities.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.62\textwidth]{outputs/balcova_routes.png}
+\caption{Planned optimal and naive routes for Scenario~1 on the Bal\c{c}ova map.}
+\label{fig:routes}
+\end{figure}
+
+\section{Conclusion}
+We presented an exact MILP formulation for the 3D Battery-Constrained UAV Traveling Salesman Problem incorporating asymmetric 3D energy dynamics, multi-visit cloned charging stations, MTZ subtour elimination, and a three-tier safety fallback. Computational experiments reached the global optimum for all instances with up to $8$ targets and came within $2.6\%$ of it on average for $n=12$, revealed clear battery capacity regime thresholds, and demonstrated up to $45.0\%$ energy savings over unoptimized routing. In a 3D simulator with $1{,}466$ buildings around the Izmir University of Economics campus, the optimal route saved $33.3\%$ of the planned energy in the direct-tour scenario and $18.5\%$ when recharging was required. Future work will explore multi-UAV fleet extensions (mTSP), dynamic wind-field energy coupling, and hybrid matheuristics for larger urban networks ($n > 20$).
+
+\appendix
+
+\section{Test Instance 3D Coordinates}\label{app:coords}
+Table~\ref{tab:coords} lists the exact 3D Cartesian coordinates (in meters) used in the four operational scenarios and the battery capacity sensitivity analysis of Section~4.
+
+\begin{table}[h]
+\centering
+\caption{3D coordinates $(x, y, z)$ in meters for the $n=5$ benchmark network.}
+\label{tab:coords}
+\small
+\begin{tabular}{llcccc}
+\hline
+\textbf{Node} & \textbf{Type} & $x$ (m) & $y$ (m) & $z$ (m) & $\weight_i$ (kg) \\
+\hline
+$\mathrm{DEPOT}$ & Start / Return Base & $0.0$ & $0.0$ & $0.0$ & --- \\
+$T_1$ & Target 1 & $180.0$ & $120.0$ & $40.0$ & $0.5$ \\
+$T_2$ & Target 2 & $420.0$ & $160.0$ & $75.0$ & $1.0$ \\
+$T_3$ & Target 3 & $520.0$ & $450.0$ & $90.0$ & $1.2$ \\
+$T_4$ & Target 4 & $250.0$ & $500.0$ & $60.0$ & $0.4$ \\
+$T_5$ & Target 5 & $90.0$ & $340.0$ & $35.0$ & $0.9$ \\
+$\mathrm{CS}_1$ & Charging Station 1 & $300.0$ & $250.0$ & $0.0$ & --- \\
+$\mathrm{CS}_2$ & Charging Station 2 & $450.0$ & $350.0$ & $0.0$ & --- \\
+$\mathrm{SL}_1$ & Safe Landing Zone 1 & $200.0$ & $300.0$ & $0.0$ & --- \\
+$\mathrm{SL}_2$ & Safe Landing Zone 2 & $480.0$ & $400.0$ & $0.0$ & --- \\
+\hline
+\end{tabular}
+\end{table}
+
+\section*{Acknowledgements}
+We would like to express our sincere gratitude to our advisor, Prof. Dr. G\"{o}zde Yazg{\i} T\"{u}t\"{u}nc\"{u}, for her guidance, constructive feedback, and continuous support throughout the MATH~305 Optimization~I course and the development of this project.
+
+\begin{thebibliography}{99}
+
+\bibitem{paper:otto2018} A.~Otto, N.~Agatz, J.~Campbell, B.~Golden, and E.~Pesch, \emph{Optimization approaches for civil applications of unmanned aerial vehicles (UAVs) or aerial drones: A survey}, Networks \textbf{72} (2018), no.~4, 411--458.
+
+\bibitem{paper:macrina2020} G.~Macrina, L.~Di~Puglia~Pugliese, F.~Guerriero, and G.~Laporte, \emph{Drone-based parcel delivery: A systematic review of routing problems}, Transportation Research Part C: Emerging Technologies \textbf{118} (2020), 102715.
+
+\bibitem{paper:heldkarp1962} M.~Held and R.~M.~Karp, \emph{A dynamic programming approach to sequencing problems}, Journal of the Society for Industrial and Applied Mathematics \textbf{10} (1962), no.~1, 196--210.
+
+\bibitem{paper:mtz1960} C.~E.~Miller, A.~W.~Tucker, and R.~A.~Zemlin, \emph{Integer programming formulation of traveling salesman problems}, Journal of the ACM \textbf{7} (1960), no.~4, 326--329.
+
+\bibitem{paper:pulp2011} S.~Mitchell, M.~O'Sullivan, and I.~Dunning, \emph{PuLP: A linear programming toolkit for Python}, The University of Auckland, Auckland, New Zealand, 2011.
+
+\end{thebibliography}
+
+
+\AtEndDocument{
+
+\vfill
+% When adding your photos, please remember to change the photo name or the name in the code to match!!!!!
+% ===== Member 1 =====
+\noindent
+\begin{minipage}[b]{0.25\textwidth}
+\centering
+\IfFileExists{add_your_pic_(member 1).jpg}%
+  {\includegraphics[width=1in,height=1.25in,clip,keepaspectratio]{add_your_pic_(member 1).jpg}}%
+  {\fbox{\parbox[c][1.25in][c]{1in}{\centering\small Photo}}}
+\end{minipage}
+\hfill
+\begin{minipage}[b]{0.7\textwidth}
+\textbf{Ata Tolga Dulun} is an undergraduate student in the Department of Mathematics, Izmir University of Economics (Student ID: 20220101008). His research interests include mathematical optimization, topological data analysis, and autonomous simulation systems.
+
+In this project, he led the MILP formulation, Python/PuLP solver implementation, and 3D flight simulation integration.
+\end{minipage}
+
+\vspace{1cm}
+
+% ===== Member 2 =====
+\noindent
+\begin{minipage}[b]{0.25\textwidth}
+\centering
+\IfFileExists{add_your_pic_(member 2).jpg}%
+  {\includegraphics[width=1in,height=1.25in,clip,keepaspectratio]{add_your_pic_(member 2).jpg}}%
+  {\fbox{\parbox[c][1.25in][c]{1in}{\centering\small Photo}}}
+\end{minipage}
+\hfill
+\begin{minipage}[b]{0.7\textwidth}
+\textbf{Devrim O\u{g}ul Toker} is an undergraduate student in the Department of Mathematics, Izmir University of Economics (Student ID: 20220101019). His academic interests include operations research, UAV routing literature, and scientific data visualization.
+
+In this project, he led the literature review, experimental evaluation, and result visualization.
+\end{minipage}
+
+}
+
+\end{document}

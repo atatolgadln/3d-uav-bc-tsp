@@ -1,0 +1,823 @@
+% ==============================================================================
+% MATH 305 - Optimization I | Beamer Presentation
+% Optimization of UAV Routing via a 3D Battery-Constrained TSP (3D BC-TSP)
+% Izmir University of Economics - Department of Mathematics
+% Compile with: pdfLaTeX (Overleaf-ready, zero external font dependencies)
+% Figures are read from the outputs/ folder next to this file.
+% ==============================================================================
+\documentclass[aspectratio=169,10pt]{beamer}
+
+% --- Encoding & Typography ---
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+
+% --- Math & Tables ---
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{colortbl}
+
+% --- Graphics & Diagrams ---
+\usepackage{graphicx}
+\graphicspath{{outputs/}{./}}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,calc,fit,backgrounds}
+
+% --- Color Palette (IEU Academic Navy / Teal / Warm Amber) ---
+\definecolor{NavyPrimary}{RGB}{15, 39, 68}
+\definecolor{TealAccent}{RGB}{13, 115, 119}
+\definecolor{AmberHighlight}{RGB}{217, 119, 6}
+\definecolor{CrimsonAlert}{RGB}{185, 28, 28}
+\definecolor{ForestOk}{RGB}{21, 128, 61}
+\definecolor{SlateBg}{RGB}{244, 247, 250}
+\definecolor{SlateText}{RGB}{51, 65, 85}
+\definecolor{BorderGray}{RGB}{203, 213, 225}
+
+% --- Beamer Theme Customization ---
+\usetheme{default}
+\usecolortheme{default}
+\setbeamertemplate{navigation symbols}{}
+
+\setbeamercolor{normal text}{fg=SlateText,bg=white}
+\setbeamercolor{structure}{fg=NavyPrimary}
+\setbeamercolor{alerted text}{fg=AmberHighlight}
+\setbeamercolor{frametitle}{fg=white,bg=NavyPrimary}
+\setbeamercolor{title}{fg=white}
+\setbeamercolor{subtitle}{fg=SlateBg}
+\setbeamercolor{author}{fg=white}
+\setbeamercolor{institute}{fg=SlateBg}
+\setbeamercolor{date}{fg=SlateBg}
+
+\setbeamercolor{block title}{fg=white,bg=NavyPrimary}
+\setbeamercolor{block body}{fg=SlateText,bg=SlateBg}
+\setbeamercolor{block title alerted}{fg=white,bg=CrimsonAlert}
+\setbeamercolor{block body alerted}{fg=SlateText,bg=CrimsonAlert!7}
+\setbeamercolor{block title example}{fg=white,bg=TealAccent}
+\setbeamercolor{block body example}{fg=SlateText,bg=TealAccent!7}
+
+\setbeamertemplate{blocks}[rounded][shadow=false]
+\setbeamertemplate{itemize items}[circle]
+\setbeamertemplate{enumerate items}[default]
+
+% --- Custom Frame Title ---
+\makeatletter
+\setbeamertemplate{frametitle}{%
+  \nointerlineskip%
+  \begin{beamercolorbox}[wd=\paperwidth,ht=0.92cm,dp=0.20cm,leftskip=0.50cm,rightskip=0.50cm]{frametitle}%
+    {\large\bfseries\insertframetitle}%
+    \ifx\insertframesubtitle\@empty\else%
+      \hfill{\scriptsize\normalfont\color{SlateBg!85}\insertframesubtitle}%
+    \fi%
+  \end{beamercolorbox}%
+  \nointerlineskip%
+  {\color{TealAccent}\hrule height 1.8pt}%
+}
+\makeatother
+
+% --- Custom Footer ---
+\setbeamertemplate{footline}{%
+  \leavevmode%
+  \hbox{%
+    \begin{beamercolorbox}[wd=.78\paperwidth,ht=0.52cm,dp=0.18cm,leftskip=0.55cm]{normal text}%
+      \tiny\color{SlateText!75}\textbf{Izmir University of Economics} \;|\; MATH 305 -- Optimization I \;|\; 3D UAV BC-TSP Routing%
+    \end{beamercolorbox}%
+    \begin{beamercolorbox}[wd=.22\paperwidth,ht=0.52cm,dp=0.18cm,rightskip=0.55cm]{normal text}%
+      \hfill\tiny\bfseries\color{NavyPrimary}\insertframenumber{} / \inserttotalframenumber%
+    \end{beamercolorbox}%
+  }%
+}
+
+% --- Convenience Macros ---
+\newcommand{\pill}[2]{%
+  \tikz[baseline=(X.base)] \node[fill=#1,text=white,rounded corners=2.5pt,inner xsep=5pt,inner ysep=2pt,font=\scriptsize\bfseries] (X) {#2};%
+}
+\newcommand{\mathbox}[1]{%
+  \begin{center}
+  \colorbox{SlateBg}{%
+    \parbox{0.94\linewidth}{\centering\vspace{2pt}#1\vspace{2pt}}%
+  }
+  \end{center}
+}
+
+% --- Readable Notation ---
+% Teal = decision variable (chosen by the solver), Navy = given data.
+\newcommand{\dvar}[1]{{\color{TealAccent}\mathit{#1}}}
+\newcommand{\data}[1]{{\color{NavyPrimary}\mathit{#1}}}
+\newcommand{\fly}{\dvar{fly}}
+\newcommand{\visit}{\dvar{visit}}
+\newcommand{\charge}{\dvar{charge}}
+\newcommand{\load}{\dvar{load}}
+\newcommand{\batt}{\dvar{battery}}
+\newcommand{\order}{\dvar{order}}
+\newcommand{\energy}{\data{energy}}
+\newcommand{\weight}{\data{weight}}
+\newcommand{\dist}{\data{distance}}
+\newcommand{\climb}{\data{climb}}
+\newcommand{\descent}{\data{descent}}
+\newcommand{\Tset}{T}
+\newcommand{\Cset}{C}
+\newcommand{\Sset}{S}
+\newcommand{\stops}{\mathrm{Stops}}
+\newcommand{\finishes}{\mathrm{Ends}}
+% Plain-language explanation printed under a formula
+\newcommand{\means}[1]{{\footnotesize\centering #1\par}}
+
+% --- Document Metadata ---
+\title[3D UAV BC-TSP Routing]{Optimization of UAV Routing via a 3D Battery-Constrained Traveling Salesman Problem}
+\subtitle{Intermediate Recharging, Payload-Coupled Energy, Hierarchical Safety Fallback \& Real-World 3D Simulation}
+\author[Dulun \& Toker]{Ata Tolga Dulun {\footnotesize(20220101008)} \quad\and\quad Devrim O\u{g}ul Toker {\footnotesize(20220101019)}}
+\institute[IEU]{Department of Mathematics, Izmir University of Economics\\[2pt]
+\footnotesize Supervisor: Prof.\ Dr.\ G\"{o}zde Yazg{\i} T\"{u}t\"{u}nc\"{u}}
+\date{MATH 305 -- Optimization I \;|\; December 2026}
+
+% ==============================================================================
+\begin{document}
+% ==============================================================================
+
+% ------------------------------------------------------------------------------
+% SLIDE 1: TITLE SLIDE
+% ------------------------------------------------------------------------------
+\begin{frame}[plain]
+\begin{tikzpicture}[remember picture,overlay]
+  % Full navy header band
+  \fill[NavyPrimary] (current page.north west) rectangle ([yshift=-5.7cm]current page.north east);
+  % Teal accent bar
+  \fill[TealAccent] ([yshift=-5.7cm]current page.north west) rectangle ([yshift=-5.88cm]current page.north east);
+  % Subtle geometric accents on top-right
+  \fill[white,opacity=0.05] ([xshift=-3.2cm,yshift=-0.4cm]current page.north east) circle (2.3cm);
+  \fill[white,opacity=0.04] ([xshift=-1.2cm,yshift=-4.2cm]current page.north east) circle (1.7cm);
+\end{tikzpicture}
+
+\vspace{0.25cm}
+{\scriptsize\bfseries\color{TealAccent!45!white} IZMIR UNIVERSITY OF ECONOMICS \quad|\quad DEPARTMENT OF MATHEMATICS \quad|\quad MATH 305 -- OPTIMIZATION I}
+
+\vspace{0.35cm}
+{\LARGE\bfseries\color{white} Optimization of UAV Routing via a 3D Battery-Constrained Traveling Salesman Problem}\\[0.25cm]
+{\normalsize\color{SlateBg!90} Intermediate Recharging, Payload-Coupled Energy, 3-Tier Safety Fallback \& Real-World 3D Simulation}
+
+\vspace{0.30cm}
+\begin{columns}[T]
+  \begin{column}{0.52\textwidth}
+    {\scriptsize\bfseries\color{AmberHighlight!70!white} TEAM MEMBERS}\\[2pt]
+    {\small\color{white}\textbf{Ata Tolga Dulun} \footnotesize(20220101008)}\\
+    {\small\color{white}\textbf{Devrim O\u{g}ul Toker} \footnotesize(20220101019)}
+  \end{column}
+  \begin{column}{0.44\textwidth}
+    {\scriptsize\bfseries\color{AmberHighlight!70!white} ADVISOR / INSTRUCTOR}\\[2pt]
+    {\small\color{white}\textbf{Prof.\ Dr.\ G\"{o}zde Yazg{\i} T\"{u}t\"{u}nc\"{u}}}\\
+    {\footnotesize\color{SlateBg!85} Department of Mathematics, IEU}
+  \end{column}
+\end{columns}
+
+\vspace{1.55cm}
+% Bottom highlight cards
+\begin{columns}[T,totalwidth=\textwidth]
+  \begin{column}{0.225\textwidth}
+    \begin{block}{\centering\scriptsize Exact MILP Model}
+      \centering\scriptsize Best route found with PuLP + CBC
+    \end{block}
+  \end{column}
+  \begin{column}{0.225\textwidth}
+    \begin{block}{\centering\scriptsize Asymmetric 3D + Cargo}
+      \centering\scriptsize Climbing costs $3\times$ level flight; parcels add energy
+    \end{block}
+  \end{column}
+  \begin{column}{0.225\textwidth}
+    \begin{block}{\centering\scriptsize 3-Tier Safety Logic}
+      \centering\scriptsize Full Tour $\to$ Partial RTL $\to$ Emergency Safe Landing
+    \end{block}
+  \end{column}
+  \begin{column}{0.225\textwidth}
+    \begin{block}{\centering\scriptsize Up to 45\% Saved}
+      \centering\scriptsize vs.\ naive FIFO; 3D map of $1{,}466$ OSM buildings
+    \end{block}
+  \end{column}
+\end{columns}
+\end{frame}
+
+% ------------------------------------------------------------------------------
+% SLIDE 2: OUTLINE
+% ------------------------------------------------------------------------------
+\begin{frame}{Presentation Outline}{Roadmap}
+\vspace{0.2cm}
+\begin{columns}[T]
+  \begin{column}{0.48\textwidth}
+    \begin{block}{1. Problem Definition \& Motivation}
+      \footnotesize Why classical 2D TSP fails for civil UAV logistics; literature foundation.
+    \end{block}
+    \vspace{0.15cm}
+    \begin{block}{2. 3D Energy Model \& Network Structure}
+      \footnotesize Energy cost of climbing and carrying parcels; where the drone can go.
+    \end{block}
+    \vspace{0.15cm}
+    \begin{block}{3. Mathematical Formulation}
+      \footnotesize Readable variable names, the objective, and constraints (C1)--(C8) in plain words.
+    \end{block}
+  \end{column}
+  \begin{column}{0.48\textwidth}
+    \begin{exampleblock}{4. Computational Results \& Sensitivity}
+      \footnotesize Four operational scenarios (empty vs.\ loaded), $B_{\mathrm{full}}$ sweep, scalability ($n=4\dots12$).
+    \end{exampleblock}
+    \vspace{0.15cm}
+    \begin{exampleblock}{5. Real-World 3D Simulator \& MAVLink}
+      \footnotesize Three.js 6-DOF physics, 7-ray LiDAR, rebuilt Bal\c{c}ova map, route results, QGroundControl export.
+    \end{exampleblock}
+    \vspace{0.15cm}
+    \begin{exampleblock}{6. Conclusion \& Live Demonstration}
+      \footnotesize Key achievements, future extensions, and live simulator walkthrough.
+    \end{exampleblock}
+  \end{column}
+\end{columns}
+\end{frame}
+
+% ------------------------------------------------------------------------------
+% SLIDE 3: PROBLEM DEFINITION & MOTIVATION
+% ------------------------------------------------------------------------------
+\begin{frame}{Motivation \& Real-World UAV Routing Challenge}{01 | Problem Definition}
+\begin{columns}[T,totalwidth=\textwidth]
+  \begin{column}{0.46\textwidth}
+    \textbf{\color{NavyPrimary}\small Operational Bottlenecks in Civil UAVs}
+    \footnotesize
+    \begin{itemize}
+      \setlength\itemsep{3pt}
+      \item \textbf{Finite Onboard Battery:} Range and feasibility are strictly bounded by $B_{\mathrm{full}}$ and reserve $B_{\mathrm{safe}}$.
+      \item \textbf{Asymmetric 3D Airspace:} Climbing consumes $3\times$ more energy per meter than horizontal flight.
+      \item \textbf{Dynamic Parcel Weight:} Carrying cargo raises thrust; sequential drops lighten the UAV mid-tour.
+      \item \textbf{Zero-Crash Safety:} Tight batteries must degrade gracefully (Partial RTL or Safe Land) rather than returning \emph{Infeasible}.
+    \end{itemize}
+
+    \vspace{0.15cm}
+    \begin{block}{\scriptsize Key Literature Foundation}
+      \scriptsize
+      \textbullet\ Otto et al.\ (2018), \emph{Networks} 72(4): Civil UAV optimization survey.\\
+      \textbullet\ Macrina et al.\ (2020), \emph{Transp.\ Res.\ Part C}: Drone parcel delivery review.
+    \end{block}
+  \end{column}
+
+  \begin{column}{0.52\textwidth}
+    \textbf{\color{NavyPrimary}\small Classical 2D TSP vs.\ Our 3D BC-TSP}
+    \vspace{0.12cm}
+    \renewcommand{\arraystretch}{1.28}
+    \setlength{\tabcolsep}{4pt}
+    \scriptsize
+    \begin{tabular}{@{}p{1.65cm}p{2.25cm}p{2.85cm}@{}}
+      \toprule
+      \rowcolor{NavyPrimary}
+      \textcolor{white}{\textbf{Aspect}} & \textcolor{white}{\textbf{Classical 2D TSP}} & \textcolor{white}{\textbf{Our 3D BC-TSP}} \\
+      \midrule
+      Space \& Cost & 2D Euclidean (sym.) & \textbf{3D Asymmetric} (climb $\gg$ horiz.) \\
+      \rowcolor{SlateBg}
+      Payload Mass & Ignored (static cost) & \textbf{Load tracked} on every leg \\
+      Battery Limit & Unconstrained & Exact tracking + $B_{\mathrm{safe}}$ reserve \\
+      \rowcolor{SlateBg}
+      Recharging & Not supported & \textbf{Repeat visits} to chargers \\
+      Infeasibility & Returns \emph{Infeasible} & \textbf{3-Tier Safety} (RTL / Safe Land) \\
+      \rowcolor{SlateBg}
+      Validation & Abstract graph only & \textbf{1,466 OSM Buildings} + LiDAR \\
+      \bottomrule
+    \end{tabular}
+  \end{column}
+\end{columns}
+\end{frame}
+
+% ------------------------------------------------------------------------------
+% SLIDE 4: ENERGY MODEL
+% ------------------------------------------------------------------------------
+\begin{frame}{How Much Energy Does One Leg Use?}{02 | Energy Model}
+\vspace{0.15cm}
+\begin{block}{\small Step 1: Empty drone flying from $i$ to $j$}
+  \[
+    \energy_{ij} \;=\; 0.05\cdot\dist_{ij} \;+\; 0.15\cdot\climb_{ij} \;+\; 0.03\cdot\descent_{ij}
+  \]
+  \means{Add up the horizontal, upward and downward meters, each with its own price per meter.\\
+  Climbing is $3\times$ as expensive as flying level, so $A \to B$ and $B \to A$ can cost different amounts.}
+\end{block}
+\vspace{0.1cm}
+\begin{exampleblock}{\small Step 2: Drone carrying parcels}
+  \[
+    \text{energy used} \;=\; \energy_{ij}\,\bigl(1 + 0.10\cdot\load_{ij}\bigr)
+  \]
+  \means{Every kilogram on board adds $10\%$ to the energy of that leg.\\
+  Each delivery makes the drone lighter, so the next leg is cheaper.}
+\end{exampleblock}
+\vspace{0.1cm}
+{\footnotesize \textbf{\color{NavyPrimary}Example:} a level $200\text{ m}$ leg costs $0.05 \cdot 200 = 10$ units empty, and $10 \cdot (1 + 0.10 \cdot 4) = 14$ units with $4\text{ kg}$ on board.}
+\end{frame}
+
+% ------------------------------------------------------------------------------
+% SLIDE 5: NETWORK
+% ------------------------------------------------------------------------------
+\begin{frame}{Where Can the Drone Go?}{02 | Network}
+\vspace{0.25cm}
+\begin{columns}[T,totalwidth=\textwidth]
+  \begin{column}{0.53\textwidth}
+    \renewcommand{\arraystretch}{1.45}\setlength{\tabcolsep}{4pt}
+    \footnotesize
+    \begin{tabular}{@{}ll@{}}
+      \toprule
+      \textbf{\color{NavyPrimary}Name} & \textbf{\color{NavyPrimary}Meaning} \\
+      \midrule
+      $\mathrm{START}$ & Depot, or a point in the air \\
+      $\Tset$ \,(\textbf{T}argets) & $T_1,\dots,T_n$, at $35\text{--}90\text{ m}$ height \\
+      $\Cset$ \,(\textbf{C}hargers) & Charging stations, $2$ copies each \\
+      $\Sset$ \,(\textbf{S}afe zones) & Emergency landing areas \\
+      $\mathrm{DEPOT}$ & Preferred end of the mission \\
+      \midrule
+      $\stops = \Tset \cup \Cset$ & Places the drone may pass through \\
+      $\finishes = \mathrm{DEPOT} \cup \Sset$ & Places where the mission may finish \\
+      \bottomrule
+    \end{tabular}
+  \end{column}
+  \begin{column}{0.43\textwidth}
+    \begin{exampleblock}{\footnotesize Why two copies of each charger?}
+      \footnotesize The model lets the drone enter each place at most once. With two copies, it can use the same station twice.
+    \end{exampleblock}
+    \vspace{0.15cm}
+    \begin{block}{\footnotesize Which legs are allowed?}
+      \footnotesize Any leg $i \to j$ between two different places, except between two copies of the same charger.
+    \end{block}
+  \end{column}
+\end{columns}
+\end{frame}
+
+% ------------------------------------------------------------------------------
+% SLIDE 6: VARIABLES
+% ------------------------------------------------------------------------------
+\begin{frame}{Notation: Names That Say What They Mean}{03 | Mathematical Formulation}
+\vspace{0.1cm}
+{\footnotesize Subscript $ij$ always means \textbf{from $i$ to $j$}. \quad
+\textcolor{TealAccent}{\textbf{Teal}} = the solver decides. \quad \textcolor{NavyPrimary}{\textbf{Navy}} = given data.}
+
+\vspace{0.2cm}
+\begin{columns}[T,totalwidth=\textwidth]
+  \begin{column}{0.52\textwidth}
+    \renewcommand{\arraystretch}{1.4}
+    \footnotesize
+    \begin{tabular}{@{}lll@{}}
+      \toprule
+      \multicolumn{3}{@{}l}{\textbf{\color{TealAccent}What the solver decides}} \\
+      \midrule
+      $\fly_{ij}$ & $0$ or $1$ & Fly directly from $i$ to $j$? \\
+      $\visit_i$ & $0$ or $1$ & Deliver to target $i$? \\
+      $\charge_c$ & $0$ or $1$ & Use charger copy $c$? \\
+      $\load_{ij}$ & kg & Parcels on board from $i$ to $j$ \\
+      $\batt_i$ & units & Battery left on arrival at $i$ \\
+      $\order_i$ & number & Position of stop $i$ in the tour \\
+      \bottomrule
+    \end{tabular}
+  \end{column}
+  \begin{column}{0.46\textwidth}
+    \renewcommand{\arraystretch}{1.4}
+    \footnotesize
+    \begin{tabular}{@{}lll@{}}
+      \toprule
+      \multicolumn{3}{@{}l}{\textbf{\color{NavyPrimary}What we know in advance}} \\
+      \midrule
+      $\energy_{ij}$ & units & Empty-drone energy, $i$ to $j$ \\
+      $\weight_i$ & kg & Parcel for target $i$ \\
+      $B_{\mathrm{full}}$ & $35\text{--}150$ & Full battery \\
+      $B_{\mathrm{start}}$ & $B_{\mathrm{full}}$ or $12$ & Battery at the start \\
+      $B_{\mathrm{safe}}$ & $5$ or $2$ & Reserve we never use \\
+      \bottomrule
+    \end{tabular}
+  \end{column}
+\end{columns}
+
+\vspace{0.25cm}
+{\footnotesize \textbf{\color{NavyPrimary}Size for $n=5$ targets:} $107$ $\fly$, $107$ $\load$, $9$ $\visit$/$\charge$ and $22$ $\batt$/$\order$ variables. CBC finds the global optimum within a few seconds.}
+\end{frame}
+
+% ------------------------------------------------------------------------------
+% SLIDE 7: OBJECTIVE
+% ------------------------------------------------------------------------------
+\begin{frame}{Objective: What Are We Minimizing?}{03 | Mathematical Formulation}
+\vspace{0.1cm}
+\mathbox{%
+  \footnotesize
+  $\displaystyle \min\;
+  \underbrace{\sum_{i \to j} \energy_{ij}\bigl(\fly_{ij} + 0.10\,\load_{ij}\bigr)}_{\text{(1) flight energy}}
+  + \underbrace{5\sum_{c\in \Cset} \charge_c}_{\text{(2) charging}}
+  + \underbrace{10{,}000\sum_{i\in \Tset} (1 - \visit_i)}_{\text{(3) skipped targets}}
+  + \underbrace{100{,}000\sum_{s\in \Sset}\sum_{i} \fly_{is}}_{\text{(4) emergency landing}}$
+}
+\means{Use as little energy as possible, but pay a penalty for every charge, every skipped target and an emergency landing.}
+
+\vspace{0.3cm}
+{\footnotesize\textbf{\color{NavyPrimary}The large penalties create a three-step safety plan:}}
+\vspace{0.1cm}
+\begin{columns}[T,totalwidth=\textwidth]
+  \begin{column}{0.305\textwidth}
+    \begin{exampleblock}{\footnotesize 1. Full tour}
+      \footnotesize Visit every target, charge if needed, and return to the depot.
+    \end{exampleblock}
+  \end{column}
+  \begin{column}{0.305\textwidth}
+    \begin{block}{\footnotesize 2. Partial tour}
+      \footnotesize If that is impossible, visit as many targets as the battery allows and return.
+    \end{block}
+  \end{column}
+  \begin{column}{0.305\textwidth}
+    \begin{alertblock}{\footnotesize 3. Emergency landing}
+      \footnotesize If the depot is out of reach, land in a safe zone.
+    \end{alertblock}
+  \end{column}
+\end{columns}
+\end{frame}
+
+% ------------------------------------------------------------------------------
+% SLIDE 8: ROUTE CONSTRAINTS (C1-C4)
+% ------------------------------------------------------------------------------
+\begin{frame}{Constraints 1--4: Build One Connected Route}{03 | Mathematical Formulation}
+\setlength{\abovedisplayskip}{3pt}
+\setlength{\belowdisplayskip}{3pt}
+\vspace{0.1cm}
+\begin{columns}[T,totalwidth=\textwidth]
+  \begin{column}{0.47\textwidth}
+    \begin{block}{\small (C1) Leave once}
+      {\small\[ \sum_{j} \fly_{\mathrm{START},j} = 1 \]}
+      \means{Exactly one leg leaves the start.}
+    \end{block}
+    \vspace{0.15cm}
+    \begin{block}{\small (C3) Targets: arrive and leave, for each $i \in \Tset$}
+      {\small\[ \sum_{j} \fly_{ji} = \visit_i = \sum_{j} \fly_{ij} \]}
+      \means{A visited target has one leg in and one leg out.\\ A skipped target has none.}
+    \end{block}
+  \end{column}
+  \begin{column}{0.47\textwidth}
+    \begin{block}{\small (C2) Finish once}
+      {\small\[ \sum_{j \in \finishes}\,\sum_{i} \fly_{ij} = 1 \]}
+      \means{Exactly one leg ends at the depot or a safe zone.}
+    \end{block}
+    \vspace{0.15cm}
+    \begin{block}{\small (C4) Chargers: arrive and leave, for each $c \in \Cset$}
+      {\small\[ \sum_{j} \fly_{jc} = \charge_c = \sum_{j} \fly_{cj} \]}
+      \means{A used charger has one leg in and one leg out.\\ An unused charger has none.}
+    \end{block}
+  \end{column}
+\end{columns}
+\end{frame}
+
+% ------------------------------------------------------------------------------
+% SLIDE 9: BATTERY CONSTRAINTS (C5-C6)
+% ------------------------------------------------------------------------------
+\begin{frame}{Constraints 5--6: Keep Track of the Battery}{03 | Mathematical Formulation}
+\setlength{\abovedisplayskip}{3pt}
+\setlength{\belowdisplayskip}{3pt}
+\vspace{0.1cm}
+\begin{block}{\small (C5) After the start or a target}
+  {\small\[ \text{If } \fly_{ij}=1: \qquad \batt_j \;=\; \batt_i \;-\; \energy_{ij}\,(1 + 0.10\,\load_{ij}) \]}
+  \means{Battery on arrival = battery before the leg $-$ energy used on the leg.}
+\end{block}
+\vspace{0.05cm}
+\begin{exampleblock}{\small (C6) After a charger}
+  {\small\[ \text{If } \fly_{cj}=1: \qquad \batt_j \;=\; B_{\mathrm{full}} \;-\; \energy_{cj}\,(1 + 0.10\,\load_{cj}) \]}
+  \means{The drone leaves every charger with a full battery.}
+\end{exampleblock}
+\vspace{0.05cm}
+\begin{block}{\small Safety limits}
+  {\small\[ \batt_{\mathrm{START}} = B_{\mathrm{start}}, \qquad B_{\mathrm{safe}} \le \batt_i \le B_{\mathrm{full}} \]}
+  \means{The battery never drops below the safety reserve.}
+\end{block}
+\vspace{0.05cm}
+{\scriptsize \textbf{\color{NavyPrimary}In the solver:} each ``if'' becomes two linear inequalities ($\le$ and $\ge$) with a large constant times $(1-\fly_{ij})$, the \emph{Big-M} method. When $\fly_{ij}=0$, the rule is switched off.}
+\end{frame}
+
+% ------------------------------------------------------------------------------
+% SLIDE 10: ORDER AND LOAD CONSTRAINTS (C7-C8)
+% ------------------------------------------------------------------------------
+\begin{frame}{Constraints 7--8: Visit Order and Parcels}{03 | Mathematical Formulation}
+\setlength{\abovedisplayskip}{3pt}
+\setlength{\belowdisplayskip}{3pt}
+\vspace{0.1cm}
+\begin{block}{\small (C7) No separate loops, for $i,j \in \stops$}
+  {\small\[ \text{If } \fly_{ij}=1: \qquad \order_j \;\ge\; \order_i + 1 \]}
+  \means{The next stop always has a higher number, so the route cannot circle back and form a loop cut off from the depot. (Known as \emph{MTZ subtour elimination}; also written with Big-M.)}
+\end{block}
+\vspace{0.05cm}
+\begin{exampleblock}{\small (C8) Parcels on board}
+  \footnotesize
+  \renewcommand{\arraystretch}{1.75}
+  \begin{tabular}{@{}l@{\hspace{0.6cm}}l@{}}
+    $\sum_{j} \load_{\mathrm{START},j} = \sum_{i \in \Tset} \weight_i\,\visit_i$ & Take off with exactly the parcels to be delivered. \\
+    $\sum_{j} \load_{ji} - \sum_{j} \load_{ij} = \weight_i\,\visit_i$ & At target $i$, the load drops by that parcel's weight. \\
+    $\sum_{j} \load_{jc} = \sum_{j} \load_{cj}$ & Charging does not change the load. \\
+    $\sum_{j \in \finishes}\sum_{i} \load_{ij} = 0$ & Finish with no parcels left. \\
+    $0 \le \load_{ij} \le \bigl(\sum_{k \in \Tset}\weight_k\bigr)\,\fly_{ij}$ & Parcels travel only on legs that are flown. \\
+  \end{tabular}
+\end{exampleblock}
+\end{frame}
+
+% ------------------------------------------------------------------------------
+% SLIDE 11: OPERATIONAL SCENARIOS (EMPTY VS. PAYLOAD)
+% ------------------------------------------------------------------------------
+\begin{frame}{Operational Scenario Validation (Empty vs.\ Loaded)}{04 | Computational Results}
+\vspace{0.05cm}
+{\scriptsize Benchmark network: $n=5$ targets ($z \in [35,90]\text{ m}$, parcel weights $[0.5, 1.0, 1.2, 0.4, 0.9]\text{ kg}$, total $4.0\text{ kg}$), $2$ chargers ($\mathrm{CS}_1,\mathrm{CS}_2$), $2$ safe zones ($\mathrm{SL}_1,\mathrm{SL}_2$). Solved to $100\%$ global optimality with PuLP + CBC.}
+
+\vspace{0.2cm}
+\begin{center}
+\renewcommand{\arraystretch}{1.3}
+\scriptsize
+\begin{tabular}{@{}lccccc@{}}
+  \toprule
+  \rowcolor{NavyPrimary}
+  \textcolor{white}{\textbf{Scenario}} & \textcolor{white}{$B_{\mathrm{full}} / B_{\mathrm{start}}$} & \textcolor{white}{\textbf{Targets}} & \textcolor{white}{\textbf{Charges}} & \textcolor{white}{\textbf{Empty Energy}} & \textcolor{white}{\textbf{Outcome (battery left)}} \\
+  \midrule
+  \textbf{1. Direct Full Tour} & $150 / 150$ & $5/5$ & $0$ & $97.15$ & Depot RTL ($52.85$) \\
+  \rowcolor{SlateBg}
+  \textbf{2. Recharged Tour} & $65 / 65$ & $5/5$ & $2$ & $122.88$ & Depot RTL ($6.78$) \\
+  \textbf{3. Partial + RTL} & $35 / 35$ & $3/5$ & $4$ & $121.29$ & Depot RTL ($8.14$) \\
+  \rowcolor{SlateBg}
+  \textbf{4. Critical Battery} & $65 / 12$ & $0/2$ & $0$ & $3.52$ & Safe Land $\mathrm{SL}_2$ ($8.48$) \\
+  \bottomrule
+\end{tabular}
+\end{center}
+
+\vspace{0.3cm}
+\begin{columns}[T]
+  \begin{column}{0.48\textwidth}
+    \begin{exampleblock}{\scriptsize Key Insight: Payload Reverses Optimal Tour Direction!}
+      \scriptsize
+      \begin{itemize}
+        \setlength\itemsep{3pt}
+        \item \textbf{Empty UAV (Scen.\ 1):} $\mathrm{START} \to T_5 \to T_4 \to T_3 \to T_2 \to T_1 \to \mathrm{DEPOT}$ ($97.15$ units).
+        \item \textbf{Loaded UAV ($4.0\text{ kg}$):} Reverses to $\mathrm{START} \to T_1 \to T_2 \to T_3 \to T_4 \to T_5 \to \mathrm{DEPOT}$ ($117.36$ units) --- shedding heaviest parcels ($T_2, T_3$) early cuts downstream energy!
+      \end{itemize}
+    \end{exampleblock}
+  \end{column}
+
+  \begin{column}{0.48\textwidth}
+    \begin{block}{\scriptsize Loaded Behavior under Tight Batteries}
+      \scriptsize
+      \begin{itemize}
+        \setlength\itemsep{3pt}
+        \item \textbf{Scenario 2 ($B_{\mathrm{full}}=65$):} Completes all $5$ targets via $\mathrm{CS}_1, \mathrm{CS}_2$ ($150.43$ units loaded vs.\ $122.88$ empty).
+        \item \textbf{Scenario 3 ($B_{\mathrm{full}}=35$):} Adapts to $1/5$ target ($0.5\text{ kg}$, $29.67$ units) with safe Depot RTL.
+        \item \textbf{Scenario 4 ($B_{\mathrm{start}}=12$):} Airborne at $(490,420,80\text{ m})$ $\to$ instant descent to $\mathrm{SL}_2$ ($3.52$ units).
+      \end{itemize}
+    \end{block}
+  \end{column}
+\end{columns}
+\end{frame}
+
+% ------------------------------------------------------------------------------
+% SLIDE 12: BATTERY CAPACITY SENSITIVITY ANALYSIS
+% ------------------------------------------------------------------------------
+\begin{frame}{Battery Capacity Sweep ($B_{\mathrm{full}} \in [25, 150]$)}{04 | Sensitivity Analysis}
+\begin{center}
+  \includegraphics[width=0.96\textwidth,height=0.55\textheight,keepaspectratio]{sensitivity_battery.png}
+\end{center}
+\vspace{-0.15cm}
+\begin{columns}[T,totalwidth=\textwidth]
+  \begin{column}{0.305\textwidth}
+    \begin{alertblock}{\scriptsize Regime 1: $B_{\mathrm{full}} < 45$}
+      \scriptsize \textbf{Partial Tour + RTL.} Full coverage infeasible; visited targets scale $0/5 \to 4/5$ with guaranteed Depot return.
+    \end{alertblock}
+  \end{column}
+  \begin{column}{0.305\textwidth}
+    \begin{block}{\scriptsize Regime 2: $45 \le B_{\mathrm{full}} < 110$}
+      \scriptsize \textbf{Recharged Full Tour.} All $5$ targets visited using $4 \to 1$ charges; detour energy drops $157.24 \to 107.21$ units.
+    \end{block}
+  \end{column}
+  \begin{column}{0.305\textwidth}
+    \begin{exampleblock}{\scriptsize Regime 3: $B_{\mathrm{full}} \ge 110$}
+      \scriptsize \textbf{Direct Full Tour.} Zero recharges needed; total energy plateaus at the global minimum of $97.15$ units.
+    \end{exampleblock}
+  \end{column}
+\end{columns}
+\end{frame}
+
+% ------------------------------------------------------------------------------
+% SLIDE 13: SCALABILITY & BENCHMARKING
+% ------------------------------------------------------------------------------
+\begin{frame}{Solver Scalability \& Energy Savings ($n = 4\dots12$)}{04 | Benchmarking}
+\begin{center}
+  \includegraphics[width=0.88\textwidth,height=0.43\textheight,keepaspectratio]{sensitivity_scalability.png}
+\end{center}
+\vspace{-0.2cm}
+\begin{columns}[T,totalwidth=\textwidth]
+  \begin{column}{0.59\textwidth}
+    \renewcommand{\arraystretch}{1.12}
+    \setlength{\tabcolsep}{4pt}
+    \scriptsize
+    \begin{tabular}{@{}cccccc@{}}
+      \toprule
+      \rowcolor{NavyPrimary}
+      \textcolor{white}{$n$} & \textcolor{white}{\textbf{Solve Time}} & \textcolor{white}{\textbf{MILP}} & \textcolor{white}{\textbf{Nearest Nbr}} & \textcolor{white}{\textbf{Naive FIFO}} & \textcolor{white}{\textbf{vs.\ Naive}} \\
+      \midrule
+      $4$  & $0.39\text{ s}$  & $86.47$  & $90.39$  & $100.90$ & $\mathbf{-14.3\%}$ \\
+      \rowcolor{SlateBg}
+      $6$  & $0.98\text{ s}$  & $100.40$ & $103.47$ & $141.03$ & $\mathbf{-28.8\%}$ \\
+      $8$  & $6.00\text{ s}$  & $107.64$ & $111.28$ & $173.47$ & $\mathbf{-37.9\%}$ \\
+      \rowcolor{SlateBg}
+      $10$ & $22.86\text{ s}$ & $127.27^{\dagger}$ & $134.04$ & $204.22$ & $\mathbf{-37.7\%}$ \\
+      $12$ & $24.78\text{ s}$ & $131.02^{\dagger}$ & $142.53$ & $238.25$ & $\mathbf{-45.0\%}$ \\
+      \bottomrule
+    \end{tabular}
+  \end{column}
+
+  \begin{column}{0.39\textwidth}
+    \begin{exampleblock}{\scriptsize Key Takeaways (3-Seed Mean)}
+      \scriptsize
+      \begin{itemize}
+        \setlength\itemsep{1.5pt}
+        \item \textbf{Global optimum} confirmed for $n \le 8$.
+        \item $^{\dagger}$\,Best route at the $25\text{ s}$ limit: $1.4\%$ ($n{=}10$) and $2.6\%$ ($n{=}12$) above the exact optimum.
+        \item \textbf{Up to 45.0\% energy saved} vs.\ Naive FIFO.
+        \item Extra \textbf{3.0\%--8.1\% gain} over Nearest Neighbor.
+      \end{itemize}
+    \end{exampleblock}
+  \end{column}
+\end{columns}
+\end{frame}
+
+% ------------------------------------------------------------------------------
+% SLIDE 14: REAL-WORLD 3D SIMULATOR & QGROUNDCONTROL
+% ------------------------------------------------------------------------------
+\begin{frame}{Real-World 3D Web Drone Simulator \& QGroundControl}{05 | System Implementation}
+\vspace{0.05cm}
+% TikZ End-to-End Pipeline
+\begin{center}
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  node distance=0.38cm,
+  box/.style={rectangle,rounded corners=3pt,draw=NavyPrimary,fill=SlateBg,thick,
+              minimum height=0.82cm,text width=2.25cm,align=center,font=\scriptsize\bfseries,text=NavyPrimary},
+  arr/.style={-{Stealth[length=2.4mm]},thick,TealAccent}
+]
+  \node[box] (osm)  {OSM 3D Map\\{\tiny\normalfont\texttt{osm\_map.py}}};
+  \node[box,right=of osm]  (milp) {MILP Solver\\{\tiny\normalfont PuLP / CBC}};
+  \node[box,right=of milp] (api)  {FastAPI Server\\{\tiny\normalfont\texttt{sim3d\_server.py}}};
+  \node[box,right=of api]  (sim)  {Three.js 6-DOF\\{\tiny\normalfont + 7-Ray LiDAR}};
+  \node[box,right=of sim,fill=TealAccent!12,draw=TealAccent] (qgc) {QGroundControl\\{\tiny\normalfont MAVLink / \texttt{.plan}}};
+
+  \draw[arr] (osm)  -- (milp);
+  \draw[arr] (milp) -- (api);
+  \draw[arr] (api)  -- (sim);
+  \draw[arr] (sim)  -- (qgc);
+\end{tikzpicture}%
+}
+\end{center}
+
+\vspace{0.25cm}
+\begin{columns}[T,totalwidth=\textwidth]
+  \begin{column}{0.305\textwidth}
+    \begin{block}{\scriptsize 1. Real IEU / Bal\c{c}ova 3D Map}
+      \scriptsize
+      \begin{itemize}
+        \setlength\itemsep{3pt}
+        \item Parsed \texttt{ieu\_campus\_3d.osm} into \textbf{1,466 building footprints} and 261 road segments (86 named streets).
+        \item High-FPS merged \texttt{BufferGeometry} meshes with Day/Night lighting.
+        \item Map-aware generator places CS/SL on open ground \& targets on rooftops.
+      \end{itemize}
+    \end{block}
+  \end{column}
+
+  \begin{column}{0.305\textwidth}
+    \begin{block}{\scriptsize 2. 6-DOF Physics \& LiDAR}
+      \scriptsize
+      \begin{itemize}
+        \setlength\itemsep{3pt}
+        \item \textbf{7-ray forward LiDAR} with roof-clearance floor detection.
+        \item Autonomous \texttt{CLIMB OVER} / \texttt{DODGE LEFT/RIGHT} maneuvers (\textbf{0 collisions in 26 test flights}).
+        \item Roll/pitch attitude, braking, wind turbulence \& FPV/Follow/Top cameras.
+      \end{itemize}
+    \end{block}
+  \end{column}
+
+  \begin{column}{0.305\textwidth}
+    \begin{exampleblock}{\scriptsize 3. Dual Race \& MAVLink}
+      \scriptsize
+      \begin{itemize}
+        \setlength\itemsep{3pt}
+        \item \textbf{Optimal vs.\ Naive Race:} Identical parcel payloads; live mass drop \& battery drain.
+        \item \textbf{Active Failsafe:} $<12\%$ auto-diverts to CS/SL; $0\%$ safe vertical descent.
+        \item \textbf{QGC v5:} Standard \texttt{.plan}/\texttt{.waypoints} export + live \texttt{pymavlink} telemetry.
+      \end{itemize}
+    \end{exampleblock}
+  \end{column}
+\end{columns}
+\end{frame}
+
+% ------------------------------------------------------------------------------
+% SLIDE 15: REBUILT BALCOVA MAP
+% ------------------------------------------------------------------------------
+\begin{frame}{Rebuilt 3D Map of Bal\c{c}ova}{05 | System Implementation}
+\vspace{0.1cm}
+\begin{columns}[T,totalwidth=\textwidth]
+  \begin{column}{0.635\textwidth}
+    \includegraphics[width=\linewidth]{balcova_overview.jpg}\\[1pt]
+    {\scriptsize View north-east from the IEU campus}
+  \end{column}
+  \begin{column}{0.345\textwidth}
+    \includegraphics[width=\linewidth,trim=0 60 0 110,clip]{balcova_metro.jpg}\\[1pt]
+    {\scriptsize \c{C}a\u{g}da\c{s} metro station, Ege Park \& Ramada}\\[4pt]
+    \includegraphics[width=\linewidth,trim=0 0 0 170,clip]{balcova_street.jpg}\\[1pt]
+    {\scriptsize \c{C}aml{\i}ca Sokak from low altitude}
+  \end{column}
+\end{columns}
+
+\vspace{0.15cm}
+{\footnotesize
+\textbf{\color{TealAccent}From map data:} footprints, streets and names (OpenStreetMap), terrain slope (DEM).\\
+\textbf{\color{AmberHighlight}Estimated:} building heights, from satellite-image shadows or neighboring buildings.}
+\end{frame}
+
+% ------------------------------------------------------------------------------
+% SLIDE 16: ROUTE RESULTS ON THE REBUILT MAP
+% ------------------------------------------------------------------------------
+\begin{frame}{Optimal vs.\ Naive Routes on the Bal\c{c}ova Map}{05 | Simulation Results}
+\vspace{0.1cm}
+\begin{columns}[T,totalwidth=\textwidth]
+  \begin{column}{0.43\textwidth}
+    \centering
+    \includegraphics[width=\linewidth,height=0.74\textheight,keepaspectratio]{balcova_routes.png}\\[1pt]
+    {\scriptsize Scenario 1, planned routes and energy (units)}
+  \end{column}
+  \begin{column}{0.55\textwidth}
+    \renewcommand{\arraystretch}{1.3}
+    \setlength{\tabcolsep}{3.5pt}
+    \scriptsize
+    \begin{tabular}{@{}lccccc@{}}
+      \toprule
+      \rowcolor{NavyPrimary}
+      \textcolor{white}{\textbf{Scenario}} & \textcolor{white}{$B_{\mathrm{full}}$} & \textcolor{white}{\textbf{Targets}} & \textcolor{white}{\textbf{Optimal}} & \textcolor{white}{\textbf{Naive}} & \textcolor{white}{\textbf{Saving}} \\
+      \midrule
+      \textbf{1. Direct tour} & $185$ & $5/5$ & $88.41$ & $132.51$ & $\mathbf{33.3\%}$ \\
+      \rowcolor{SlateBg}
+      \textbf{2. Recharged tour} & $80$ & $5/5$ & $108.06$ & $132.51$ & $\mathbf{18.5\%}$ \\
+      \textbf{3. Partial + RTL} & $55$ & $3/5$ & $80.49$ & --- & --- \\
+      \rowcolor{SlateBg}
+      \textbf{4. Safe landing} & $65$ & --- & $5.46$ & --- & --- \\
+      \bottomrule
+    \end{tabular}
+
+    \vspace{0.3cm}
+    \begin{exampleblock}{\scriptsize Reading the Results}
+      \scriptsize
+      \begin{itemize}
+        \setlength\itemsep{3pt}
+        \item \textbf{Naive} serves the same five targets in the unoptimized order $T_4 \to T_2 \to T_5 \to T_3 \to T_1$.
+        \item \textbf{Scenario 2} still saves $18.5\%$ after two charging detours; the naive plan needs more than one full battery.
+        \item \textbf{Scenarios 3--4} skip targets for safety, so a saving against the full naive tour would not be a fair comparison.
+      \end{itemize}
+    \end{exampleblock}
+    \vspace{0.05cm}
+    {\scriptsize Energies include terrain and rooftop clearance, without payload. They differ from the benchmark network on slides 11--13.}
+  \end{column}
+\end{columns}
+\end{frame}
+
+% ------------------------------------------------------------------------------
+% SLIDE 17: CONCLUSION & LIVE DEMO
+% ------------------------------------------------------------------------------
+\begin{frame}{Conclusion, Future Work \& Live Demonstration}{06 | Wrap-Up}
+\begin{columns}[T]
+  \begin{column}{0.49\textwidth}
+    \begin{block}{\small Summary of Achievements}
+      \scriptsize
+      \begin{itemize}
+        \setlength\itemsep{4pt}
+        \item \textbf{Exact 3D BC-TSP MILP:} Finds the best delivery order while tracking climbs, parcel weight, battery and charging stops.
+        \item \textbf{Zero-Crash Safety Design:} Three-step plan: full tour, partial tour, or emergency landing.
+        \item \textbf{Proven Efficiency:} Global optimum for $n \le 8$, within $2.6\%$ at $n=12$; up to \textbf{45.0\% energy savings} vs.\ unoptimized routes.
+        \item \textbf{Real-World Map:} \textbf{33.3\%} saving in Scenario 1 over $1{,}466$ IEU/Bal\c{c}ova buildings, with live LiDAR \& QGC export.
+      \end{itemize}
+    \end{block}
+
+    \vspace{0.15cm}
+    \begin{exampleblock}{\small Future Extensions}
+      \scriptsize Multi-UAV fleet routing (mTSP) \;\textbullet\; Dynamic wind-field energy coupling \;\textbullet\; Hybrid matheuristics for large urban networks ($n > 20$).
+    \end{exampleblock}
+  \end{column}
+
+  \begin{column}{0.48\textwidth}
+    \begin{alertblock}{\small Live Demo Checklist (\texttt{localhost:8766})}
+      \scriptsize
+      \begin{enumerate}
+        \setlength\itemsep{4pt}
+        \item \textbf{Scenario 2 (Recharging):} Launch $B_{\mathrm{full}}=80$ mission with $\mathrm{CS}_1$ \& $\mathrm{CS}_2$ stops.
+        \item \textbf{Optimal vs.\ Naive Race:} Compare 3D trajectory, parcel unloading, and live battery drain.
+        \item \textbf{7-Ray LiDAR Avoidance:} Observe autonomous building climb-over/dodge.
+        \item \textbf{Random 3D Scenario:} Generate a fresh campus mission \& solve the MILP live (allow up to $30\text{ s}$).
+      \end{enumerate}
+      \vspace{2pt}
+      \centering\texttt{python src/sim3d\_server.py {-}{-}port 8766}
+    \end{alertblock}
+
+    \vspace{0.35cm}
+    \begin{center}
+      {\Large\bfseries\color{NavyPrimary} Thank You!}\\[3pt]
+      {\small\color{TealAccent} Questions \& Discussion}\\[4pt]
+      {\scriptsize\color{SlateText} Ata Tolga Dulun \& Devrim O\u{g}ul Toker \;|\; IEU MATH 305}
+    \end{center}
+  \end{column}
+\end{columns}
+\end{frame}
+
+% ==============================================================================
+\end{document}
+% ==============================================================================

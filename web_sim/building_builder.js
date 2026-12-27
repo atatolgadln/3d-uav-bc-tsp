@@ -6,6 +6,10 @@
  * - Preserves X-Ray camera-to-drone corridor transparency
  * - Architectural roof parapets (merged geometry)
  * - InstancedMesh rooftop details: HVAC units, elevator penthouses, solar panels, antennas & red aviation beacons
+ * - Hipped terracotta roofs / measured flat-roof colours (satellite), balconies, solar water heaters,
+ *   mall facades, mosque domes and minarets
+ *
+ * Style ids: 0 campus, 1 residential, 2 office/tower, 3 tiled roof, 4 mall / hall, 5 plain wall
  */
 
 import * as THREE from "three";
@@ -21,29 +25,180 @@ function detHash(n) {
 function getBuildingStyle(b) {
   const r = detHash(b.id * 17 + 3);
   const c = new THREE.Color();
-  let styleId = 1.0; // 0 = glass/campus, 1 = residential plaster, 2 = commercial/office
+  const pick = (palette) => c.setHex(palette[Math.floor(r * palette.length) % palette.length]);
+  let styleId = 1.0;
 
-  if (b.type === "university" || b.type === "dormitory" || b.type === "school" || b.type === "public") {
+  if (b.use === "mosque" || b.type === "mosque") {
+    styleId = 4.0;
+    pick([0xe9e4d8, 0xe4ddcd]);
+  } else if (b.use === "mall") {
+    styleId = 4.0;
+    pick([0xd9d5cc, 0xcfd3d8, 0xddd3c2]);
+  } else if (b.type === "university" || b.type === "dormitory" || b.type === "school" || b.type === "public") {
     styleId = 0.0;
-    // Modern kampüs cepheleri (açık taş grisi, soğuk gümüş, sıcak kum grisi)
-    const palette = [0xcbd5e1, 0xbfc9d6, 0xd4cfc7, 0xb8c4d4];
-    c.setHex(palette[Math.floor(r * palette.length) % palette.length]);
+    pick([0xd6dbe1, 0xcdd3da, 0xddd6ca, 0xc9d1db]);
   } else if (b.type === "commercial" || b.type === "retail" || b.height >= 34) {
     styleId = 2.0;
-    // Yüksek bloklar / ticari (antrasit, çelik mavi, modern gri)
-    const palette = [0x94a3b8, 0x8899ad, 0xa8b3c2, 0x7c8ea3];
-    c.setHex(palette[Math.floor(r * palette.length) % palette.length]);
+    pick([0x94a3b8, 0x8899ad, 0xa8b3c2, 0x7c8ea3]);
   } else {
-    styleId = 1.0;
-    // Balçova / İzmir konut & apartman paleti (krem, kırık beyaz, kum beji, açık terracotta, sıcak gri)
-    const palette = [0xdcd5c9, 0xd4c7b4, 0xcfc4b8, 0xc8b5a6, 0xd8d2c7, 0xc2c8d1, 0xd6bfa9];
-    c.setHex(palette[Math.floor(r * palette.length) % palette.length]);
+    // Balçova konut paleti: beyaz, krem, bej, soluk sarı, somon, açık gri
+    pick([0xe9e4da, 0xe6dcc8, 0xddcfb8, 0xe8dcae, 0xdcb9a0, 0xd3d5d6, 0xefece5, 0xd9c3a5]);
   }
-
-  // Hafif ton varyasyonu
-  const v = (detHash(b.id * 31 + 7) - 0.5) * 0.08;
-  c.offsetHSL(0, 0, v);
+  c.offsetHSL(0, 0, (detHash(b.id * 31 + 7) - 0.5) * 0.06);
   return { color: c, styleId, seed: r };
+}
+
+function signedArea(p) {
+  let a = 0;
+  for (let i = 0; i < p.length; i++) {
+    const q = p[(i + 1) % p.length];
+    a += p[i][0] * q[1] - q[0] * p[i][1];
+  }
+  return a / 2;
+}
+
+/** Saat yönü tersine çevirir ve neredeyse doğrusal köşeleri atar. */
+function cleanRing(poly) {
+  let p = signedArea(poly) < 0 ? [...poly].reverse() : [...poly];
+  p = p.filter((v, i) => {
+    const a = p[(i + p.length - 1) % p.length];
+    const b = p[(i + 1) % p.length];
+    const ux = v[0] - a[0], uy = v[1] - a[1], wx = b[0] - v[0], wy = b[1] - v[1];
+    const l = Math.hypot(ux, uy) * Math.hypot(wx, wy);
+    return l > 1e-6 && (Math.abs(ux * wy - uy * wx) / l > 0.14 || ux * wx + uy * wy < 0);
+  });
+  return p;
+}
+
+/** Poligonu d kadar içeri kaydırır; bozulursa null döner. */
+function insetRing(p, d) {
+  const n = p.length;
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const a = p[(i + n - 1) % n], v = p[i], b = p[(i + 1) % n];
+    const l1 = Math.hypot(v[0] - a[0], v[1] - a[1]), l2 = Math.hypot(b[0] - v[0], b[1] - v[1]);
+    const n1 = [-(v[1] - a[1]) / l1, (v[0] - a[0]) / l1], n2 = [-(b[1] - v[1]) / l2, (b[0] - v[0]) / l2];
+    const k = 1 + n1[0] * n2[0] + n1[1] * n2[1];
+    if (k < 0.25) return null;
+    out.push([v[0] + ((n1[0] + n2[0]) * d) / k, v[1] + ((n1[1] + n2[1]) * d) / k]);
+  }
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    if ((p[j][0] - p[i][0]) * (out[j][0] - out[i][0]) + (p[j][1] - p[i][1]) * (out[j][1] - out[i][1]) <= 0) return null;
+  }
+  return out;
+}
+
+/**
+ * Kiremit çatı: dörtgen binada kırma çatı (mahya roofZ'de), diğerlerinde eğimli kenar + üst düzlük.
+ * En yüksek nokta roofZ'yi aşmaz; böylece çarpışma ve çatıya iniş yüksekliği aynı kalır.
+ */
+function hippedRoof(poly, roofZ, height) {
+  const p = cleanRing(poly);
+  const n = p.length;
+  if (n < 4) return null;
+  const V = [];
+  const push = (z, ...pts) => pts.forEach((q, i) => V.push(q[0], z[i], -q[1]));
+  const len = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+  const eaves = insetRing(p, -0.4) || p; // saçak
+
+  if (n === 4) {
+    const e = len(p[0], p[1]) + len(p[2], p[3]) >= len(p[1], p[2]) + len(p[3], p[0]) ? eaves : [eaves[1], eaves[2], eaves[3], eaves[0]];
+    const m0 = mid(e[3], e[0]), m1 = mid(e[1], e[2]);
+    const L = len(m0, m1);
+    const half = (len(e[3], e[0]) + len(e[1], e[2])) / 4;
+    const inset = Math.min(half, L * 0.48);
+    const dx = (m1[0] - m0[0]) / L, dy = (m1[1] - m0[1]) / L;
+    const r0 = [m0[0] + dx * inset, m0[1] + dy * inset], r1 = [m1[0] - dx * inset, m1[1] - dy * inset];
+    const rise = Math.min(half * 0.42, height * 0.35, 3.0);
+    const E = roofZ - rise;
+    push([E, E, roofZ], e[0], e[1], r1);
+    push([E, roofZ, roofZ], e[0], r1, r0);
+    push([E, E, roofZ], e[2], e[3], r0);
+    push([E, roofZ, roofZ], e[2], r0, r1);
+    push([E, E, roofZ], e[1], e[2], r1);
+    push([E, E, roofZ], e[3], e[0], r0);
+    return { verts: V, eaveZ: E, ridge: [r0, r1] };
+  }
+  const area = Math.abs(signedArea(p));
+  for (const d of [3.2, 2.2, 1.4]) {
+    const top = insetRing(p, d);
+    if (!top || signedArea(top) < area * 0.12) continue;
+    const rise = Math.min(d * 0.45, height * 0.35);
+    const E = roofZ - rise;
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      push([E, E, roofZ], eaves[i], eaves[j], top[j]);
+      push([E, roofZ, roofZ], eaves[i], top[j], top[i]);
+    }
+    const tri = THREE.ShapeUtils.triangulateShape(top.map((q) => new THREE.Vector2(q[0], q[1])), []);
+    for (const [a, b, c] of tri) push([roofZ, roofZ, roofZ], top[a], top[b], top[c]);
+    return { verts: V, eaveZ: E, ridge: null };
+  }
+  return null;
+}
+
+/** Ana mesh'e eklenecek parçaya renk ve cephe bilgisi yazar. */
+function tagGeometry(geo, wall, roof, base, top, styleId, seed) {
+  const n = geo.attributes.position.count;
+  const nor = geo.attributes.normal;
+  const colors = new Float32Array(n * 3);
+  const meta = new Float32Array(n * 4);
+  for (let v = 0; v < n; v++) {
+    const c = nor && nor.getY(v) > 0.65 ? roof : wall;
+    colors.set([c.r, c.g, c.b], v * 3);
+    meta.set([base, top, styleId, seed], v * 4);
+  }
+  geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+  geo.setAttribute("aBldgMeta", new THREE.BufferAttribute(meta, 4));
+  if (geo.attributes.uv) geo.deleteAttribute("uv");
+  return geo;
+}
+
+/** Drone ile kamera arasında kalan küçük parçaları da (balkon vb.) ana bina gibi saydamlaştırır. */
+function xrayInstanced(mat, xrayUniforms) {
+  mat.onBeforeCompile = (shader) => {
+    for (const k of ["uCamPos", "uDronePos", "uDronePos2", "uDualXray"]) shader.uniforms[k] = xrayUniforms[k];
+    shader.vertexShader = shader.vertexShader
+      .replace("#include <common>", "#include <common>\nvarying vec3 vXrayPos;")
+      .replace("#include <project_vertex>", `#include <project_vertex>
+        vXrayPos = (modelMatrix * instanceMatrix * vec4(transformed, 1.0)).xyz;`);
+    shader.fragmentShader = shader.fragmentShader
+      .replace("#include <common>", `#include <common>
+        varying vec3 vXrayPos;
+        uniform vec3 uCamPos; uniform vec3 uDronePos; uniform vec3 uDronePos2; uniform float uDualXray;
+        bool xrayHit(vec3 b) {
+          vec3 ab = b - uCamPos;
+          float t = dot(vXrayPos - uCamPos, ab) / max(dot(ab, ab), 0.001);
+          return t > 0.02 && t < 0.96 && length(vXrayPos - uCamPos - t * ab) < 17.5;
+        }`)
+      .replace("#include <clipping_planes_fragment>", `#include <clipping_planes_fragment>
+        if (xrayHit(uDronePos) || (uDualXray > 0.5 && xrayHit(uDronePos2)) || length(vXrayPos - uCamPos) < 11.0) discard;`);
+  };
+  mat.customProgramCacheKey = () => "xray-instanced";
+  return mat;
+}
+
+function buildMinaret(b, terrainEnabled) {
+  const g = new THREE.Group();
+  const H = b.height;
+  const stone = new THREE.MeshStandardMaterial({ color: 0xe6e0d2, roughness: 0.85 });
+  const lead = new THREE.MeshStandardMaterial({ color: 0x6f7f8a, roughness: 0.5, metalness: 0.4 });
+  const cyl = (r0, r1, h, y, m, seg = 14) => {
+    const mesh = new THREE.Mesh(new THREE.CylinderGeometry(r1, r0, h, seg), m);
+    mesh.position.y = y + h / 2;
+    mesh.castShadow = true;
+    g.add(mesh);
+  };
+  cyl(1.2, 1.2, H * 0.24 + 2, -2, stone, 8);
+  cyl(0.85, 0.8, H * 0.46, H * 0.24, stone);
+  cyl(0.8, 1.2, 0.8, H * 0.68, stone);
+  cyl(1.2, 1.2, 0.9, H * 0.68 + 0.8, stone);
+  cyl(0.62, 0.6, H * 0.13, H * 0.68 + 1.7, stone);
+  cyl(0.8, 0.02, H * 0.19 - 1.7, H * 0.81 + 1.7, lead);
+  g.position.set(b.cx, terrainEnabled ? b.max_ground_z : 0, -b.cy);
+  return g;
 }
 
 function polygonCentroidAndArea(poly) {
@@ -118,19 +273,23 @@ export function buildRealisticBuildings({
 }) {
   const group = new THREE.Group();
   const bGeos = [];
-  const parapetGeos = [];
 
   // Çatı objeleri için yerleşim listeleri
   const hvacTransforms = [];
   const penthouseTransforms = [];
   const solarTransforms = [];
   const beaconTransforms = [];
+  const balconies = [];
+  const heaters = [];
+  const domes = [];
 
   for (let i = 0; i < buildings.length; i++) {
     const b = buildings[i];
     if (buildingById) buildingById.set(b.id, b);
     const poly = b.polygon;
     if (!poly || poly.length < 3) continue;
+    if (b.model === "minaret") group.add(buildMinaret(b, terrainEnabled));
+    if (b.model) continue; // özel 3D modeli var (minare burada, metro parçaları metro_station.js'de)
 
     const shape = new THREE.Shape();
     shape.moveTo(poly[0][0], poly[0][1]);
@@ -156,7 +315,25 @@ export function buildRealisticBuildings({
 
     const baseZ = terrainEnabled ? (b.base_z ?? (b.ground_z ?? 0) - 2.0) : 0;
     const roofZ = terrainEnabled ? (b.roof_z ?? (b.ground_z ?? 0) + b.height) : b.height;
-    const extDepth = Math.max(1.5, roofZ - baseZ);
+    const refZ = terrainEnabled ? b.min_ground_z ?? baseZ : 0; // kat çizgileri zeminden başlar
+    const { color: baseCol, styleId, seed } = getBuildingStyle(b);
+    const isMosque = b.use === "mosque" || b.type === "mosque";
+    const tiled = (b.roof === "tile" || b.roof === "red") && !isMosque;
+    const roofCol = new THREE.Color(0.42, 0.42, 0.42);
+    if (b.roof_rgb) {
+      const k = tiled ? 0.92 : 0.84; // görüntüdeki parlaklık güneş ışığını da içerir
+      roofCol.setRGB((b.roof_rgb[0] / 255) * k, (b.roof_rgb[1] / 255) * k, (b.roof_rgb[2] / 255) * k, THREE.SRGBColorSpace);
+    }
+    const hip = tiled && !b.holes ? hippedRoof(poly, roofZ, roofZ - refZ) : null;
+    let topZ = hip ? hip.eaveZ : roofZ;
+    if (isMosque) {
+      const [x0, y0, x1, y1] = b.bbox;
+      const R = Math.min(x1 - x0, y1 - y0) * 0.34;
+      const rise = Math.min(R * 0.8, (roofZ - refZ) * 0.45);
+      topZ = roofZ - rise;
+      domes.push({ x: b.cx, y: topZ, z: -b.cy, r: R, h: rise });
+    }
+    const extDepth = Math.max(1.5, topZ - baseZ);
 
     let geo;
     try {
@@ -176,37 +353,61 @@ export function buildRealisticBuildings({
     }
 
     const nonIndexed = geo.index ? geo.toNonIndexed() : geo;
-    const pos = nonIndexed.attributes.position;
-    const count = pos.count;
+    bGeos.push(tagGeometry(nonIndexed, baseCol, roofCol, refZ, topZ, styleId, seed));
 
-    const { color: baseCol, styleId, seed } = getBuildingStyle(b);
-    const colors = new Float32Array(count * 3);
-    const meta = new Float32Array(count * 4);
-
-    for (let v = 0; v < count; v++) {
-      colors[v * 3] = baseCol.r;
-      colors[v * 3 + 1] = baseCol.g;
-      colors[v * 3 + 2] = baseCol.b;
-
-      meta[v * 4] = baseZ;
-      meta[v * 4 + 1] = roofZ;
-      meta[v * 4 + 2] = styleId;
-      meta[v * 4 + 3] = seed;
+    if (hip) {
+      const hg = new THREE.BufferGeometry();
+      hg.setAttribute("position", new THREE.Float32BufferAttribute(hip.verts, 3));
+      hg.computeVertexNormals();
+      bGeos.push(tagGeometry(hg, roofCol, roofCol, refZ, topZ, 3.0, seed));
     }
 
-    nonIndexed.setAttribute("color", new THREE.BufferAttribute(colors, 3));
-    nonIndexed.setAttribute("aBldgMeta", new THREE.BufferAttribute(meta, 4));
-    if (nonIndexed.attributes.uv) nonIndexed.deleteAttribute("uv");
-    bGeos.push(nonIndexed);
-
-    // Çatı parapet ve çatı ekipmanları (yeterince büyük binalar için)
     const { cx, cy, area } = polygonCentroidAndArea(poly);
-    if (area > 45 && b.height >= 7.0) {
-      const pGeo = createParapetGeometry(poly, roofZ, b.height >= 20 ? 0.9 : 0.65, 0.38);
-      if (pGeo) parapetGeos.push(pGeo);
+    if (!hip && !isMosque && area > 45 && b.height >= 6.0) {
+      const pGeo = createParapetGeometry(poly, roofZ, b.height >= 20 ? 0.9 : 0.65, 0.3);
+      if (pGeo) bGeos.push(tagGeometry(pGeo, baseCol, baseCol, refZ, topZ, 5.0, seed));
     }
 
-    if (area > 75 && b.height >= 8.0 && pointInPoly(cx, cy, poly)) {
+    // Sokağa bakan cephede balkonlar (konutlar; yerleşim temsilidir)
+    const floors = Math.max(1, Math.round((topZ - refZ) / 3.0));
+    const floorH = (topZ - refZ) / floors;
+    if (styleId === 1.0 && b.front !== undefined && floors >= 2 && area > 55 && area < 900) {
+      const p = poly[b.front], q = poly[(b.front + 1) % poly.length];
+      const L = Math.hypot(q[0] - p[0], q[1] - p[1]);
+      const ccw = signedArea(poly) > 0 ? 1 : -1;
+      const ux = (q[0] - p[0]) / L, uy = (q[1] - p[1]) / L;
+      const nx = uy * ccw, ny = -ux * ccw;
+      const w = Math.min(3.4, L * 0.42);
+      const minZ = (terrainEnabled ? b.max_ground_z : 0) + 2.2;
+      for (const t of L > 10 ? [0.26, 0.74] : [0.5]) {
+        for (let f = 1; f < floors; f++) {
+          const y = refZ + f * floorH;
+          if (y < minZ) continue;
+          balconies.push({ x: p[0] + ux * L * t + nx * 0.55, y, z: -(p[1] + uy * L * t + ny * 0.55), rotY: Math.atan2(uy, ux), w, color: baseCol });
+        }
+      }
+    }
+
+    // Çatı güneş enerjili su ısıtıcıları (İzmir konutlarında yaygın; yerleri temsilidir)
+    if (styleId === 1.0 && area > 60 && area < 700 && detHash(b.id * 13 + 5) > 0.3) {
+      const n = Math.min(3, 1 + Math.floor(area / 130));
+      for (let h = 0; h < n; h++) {
+        let x, y;
+        if (hip && hip.ridge) {
+          const t = (h + 0.5) / n;
+          x = hip.ridge[0][0] * (1 - t) + hip.ridge[1][0] * t;
+          y = hip.ridge[0][1] * (1 - t) + hip.ridge[1][1] * t;
+        } else {
+          const a = detHash(b.id * 7 + h) * 6.28;
+          x = cx + Math.cos(a) * Math.sqrt(area) * 0.27;
+          y = cy + Math.sin(a) * Math.sqrt(area) * 0.27;
+          if (!pointInPoly(x, y, poly)) continue;
+        }
+        heaters.push({ x, y: roofZ - (hip ? 0.15 : 0), z: -y });
+      }
+    }
+
+    if (area > 75 && b.height >= 8.0 && !tiled && !isMosque && pointInPoly(cx, cy, poly)) {
       const r1 = detHash(b.id * 43 + 11);
       const r2 = detHash(b.id * 59 + 23);
       const r3 = detHash(b.id * 71 + 37);
@@ -269,7 +470,7 @@ export function buildRealisticBuildings({
       }
 
       // 3) Güneş Panelleri (özellikle üniversite/kamu ve geniş çatılar)
-      if ((b.type === "university" || b.type === "dormitory" || b.type === "school" || area > 260) && r2 > 0.3) {
+      if ((styleId === 0.0 || area > 400) && r2 > 0.5) {
         const rows = area > 450 ? 3 : 2;
         for (let rIdx = 0; rIdx < rows; rIdx++) {
           const offY = (rIdx - (rows - 1) * 0.5) * 2.6;
@@ -372,8 +573,9 @@ export function buildRealisticBuildings({
             float bBaseZ = vBldgMeta.x;
             float bRoofZ = vBldgMeta.y;
             float bStyle = vBldgMeta.z;
-            float bSeed  = vBldgMeta.w;
-            float isRoof = step(0.65, vWorldNormal.y);
+            float bSeed  = floor(vBldgMeta.w * 512.0 + 0.5) / 512.0; // interpolasyon titremesi camlarda karlanma yapmasin
+            bool isTile = bStyle > 2.5 && bStyle < 3.5;
+            float isRoof = isTile ? 1.0 : step(0.65, vWorldNormal.y);
             float hAboveBase = max(0.0, vXrayWorldPos.y - bBaseZ);
             float hBelowRoof = max(0.0, bRoofZ - vXrayWorldPos.y);
 
@@ -383,13 +585,20 @@ export function buildRealisticBuildings({
             if (isRoof > 0.5) {
               // Çatı yüzeyi: gerçekçi membran / çakıl dokusu
               float grain = bldgHash21(floor(vXrayWorldPos.xz * 1.4));
-              vec3 roofBase = mix(vec3(0.14, 0.17, 0.22), vec3(0.46, 0.48, 0.51), uIsDay);
-              diffuseColor.rgb = roofBase * (0.9 + grain * 0.18);
+              vec3 roofBase = diffuseColor.rgb * mix(vec3(0.26, 0.29, 0.36), vec3(1.0), uIsDay);
+              float pattern = 0.92 + grain * 0.12;
+              if (isTile && vWorldNormal.y < 0.995) {
+                // Kiremit sıraları; uzaktan titreşmesin diye türevle söner
+                float rowC = dot(vXrayWorldPos.xz, normalize(vWorldNormal.xz)) / 0.38;
+                float fade = 1.0 - clamp(fwidth(rowC) * 1.6, 0.0, 1.0);
+                pattern = (0.94 + 0.1 * bldgHash21(floor(vXrayWorldPos.xz * 0.8))) * (1.0 - 0.32 * fade * smoothstep(0.62, 1.0, fract(rowC)));
+              }
+              diffuseColor.rgb = roofBase * pattern;
             } else {
               // Yan duvarlar: triplanar yatay koordinat
-              float uCoord = abs(vWorldNormal.x) > abs(vWorldNormal.z)
-                ? vXrayWorldPos.z
-                : vXrayWorldPos.x;
+              // Cephe boyunca koordinat (duvar hangi yöne bakarsa baksın pencere oranı bozulmaz)
+              vec2 wallN = normalize(vWorldNormal.xz + vec2(1e-6));
+              float uCoord = vXrayWorldPos.z * wallN.x - vXrayWorldPos.x * wallN.y;
 
               // Gece duvar tonu hafifçe daha koyu ve soğuk, gündüz sıcak ve aydınlık
               vec3 wallTint = mix(diffuseColor.rgb * 0.42, diffuseColor.rgb * 0.96, uIsDay);
@@ -400,11 +609,13 @@ export function buildRealisticBuildings({
               wallTint = mix(wallTint, lobbyColor, isGroundFloor);
 
               // Çatı altı saçak/cornice şeridi
-              float isCornice = 1.0 - smoothstep(0.55, 0.85, hBelowRoof);
+              float isCornice = 1.0 - smoothstep(0.22, 0.34, hBelowRoof);
               wallTint = mix(wallTint, wallTint * 0.72, isCornice);
 
               // Kat ve pencere ızgarası
-              float floorH = (bStyle < 0.5) ? 3.6 : (bStyle > 1.5 ? 3.5 : 3.15);
+              float floorH = (bStyle < 0.5) ? 3.6 : (bStyle > 1.5 ? 3.5 : 3.0);
+              float wallH = max(1.0, bRoofZ - bBaseZ);
+              floorH = wallH / max(1.0, floor(wallH / floorH + 0.5)); // tam sayıda kat
               float winW   = (bStyle < 0.5) ? 2.4 : (bStyle > 1.5 ? 2.8 : 2.35);
 
               float floorIdx = floor(hAboveBase / floorH);
@@ -430,9 +641,16 @@ export function buildRealisticBuildings({
 
               float inWinX = step(wxMin, fx) * step(fx, wxMax);
               float inWinY = step(wyMin, fy) * step(fy, wyMax);
-              float notTopBand = step(0.95, hBelowRoof);
+              float notTopBand = step(0.45, hBelowRoof);
               float notBottomEdge = step(0.45, hAboveBase);
               isWindowPixel = inWinX * inWinY * notTopBand * notBottomEdge;
+              if (bStyle > 4.5) {
+                isWindowPixel = 0.0; // parapet / düz duvar
+              } else if (bStyle > 3.5) {
+                isWindowPixel *= isGroundFloor; // AVM: yalnızca zemin kat vitrini, üstü cephe paneli
+                float seam = step(fract(uCoord / 6.0), 0.02) + step(fract(hAboveBase / 3.0), 0.03);
+                wallTint *= 1.0 - 0.14 * min(1.0, seam);
+              }
 
               // Pencere camı + gece iç mekan ışığı
               if (isWindowPixel > 0.5) {
@@ -497,23 +715,6 @@ export function buildRealisticBuildings({
       cityMesh.castShadow = true;
       cityMesh.receiveShadow = true;
       group.add(cityMesh);
-    }
-  }
-
-  // Çatı Parapetleri (Tek Draw Call)
-  if (parapetGeos.length > 0) {
-    const mergedParapet = mergeGeometries(parapetGeos, false);
-    parapetGeos.forEach((g) => g.dispose());
-    if (mergedParapet) {
-      const pMat = new THREE.MeshStandardMaterial({
-        color: 0x64748b,
-        roughness: 0.85,
-        metalness: 0.12,
-      });
-      const pMesh = new THREE.Mesh(mergedParapet, pMat);
-      pMesh.castShadow = true;
-      pMesh.receiveShadow = true;
-      group.add(pMesh);
     }
   }
 
@@ -608,6 +809,65 @@ export function buildRealisticBuildings({
     bulbMesh.instanceMatrix.needsUpdate = true;
     group.add(mastMesh);
     group.add(bulbMesh);
+  }
+
+  // 5) Balkonlar
+  if (balconies.length > 0) {
+    const slab = new THREE.BoxGeometry(1, 0.16, 1.15);
+    const front = new THREE.BoxGeometry(1, 0.85, 0.08);
+    front.translate(0, 0.5, 0.53);
+    const back = new THREE.BoxGeometry(1, 0.85, 0.08);
+    back.translate(0, 0.5, -0.53);
+    const geo = mergeGeometries([slab, front, back], false); // iki yüz de korkuluk: cephe yönünden bağımsız
+    const mat = xrayInstanced(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8 }), xrayUniforms);
+    const mesh = new THREE.InstancedMesh(geo, mat, balconies.length);
+    const c = new THREE.Color();
+    balconies.forEach((t, i) => {
+      dummy.position.set(t.x, t.y, t.z);
+      dummy.rotation.set(0, t.rotY, 0);
+      dummy.scale.set(t.w, 1, 1);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(i, dummy.matrix);
+      mesh.setColorAt(i, c.copy(t.color).offsetHSL(0, 0, 0.03));
+    });
+    mesh.receiveShadow = true;
+    mesh.onBeforeRender = () => mat.color.setScalar(buildingThemeUniforms.uIsDay.value > 0.5 ? 1 : 0.42);
+    group.add(mesh);
+  }
+
+  // 6) Güneş enerjili su ısıtıcıları (güneye bakan panel + yatay depo)
+  if (heaters.length > 0) {
+    const paint = (g, hex) => {
+      const c = new THREE.Color(hex);
+      const n = g.attributes.position.count;
+      const a = new Float32Array(n * 3);
+      for (let i = 0; i < n; i++) a.set([c.r, c.g, c.b], i * 3);
+      g.setAttribute("color", new THREE.BufferAttribute(a, 3));
+      return g;
+    };
+    const panel = new THREE.BoxGeometry(1.9, 0.08, 1.7);
+    panel.rotateX(0.72);
+    panel.translate(0, 0.75, 0.3);
+    const tank = new THREE.CylinderGeometry(0.28, 0.28, 1.7, 10);
+    tank.rotateZ(Math.PI / 2);
+    tank.translate(0, 1.55, -0.45);
+    const geo = mergeGeometries([paint(panel, 0x1c2f4a), paint(tank, 0xe5e9ee)], false);
+    const mat = xrayInstanced(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.35, metalness: 0.3 }), xrayUniforms);
+    const mesh = new THREE.InstancedMesh(geo, mat, heaters.length);
+    heaters.forEach((t, i) => mesh.setMatrixAt(i, dummy.matrix.makeTranslation(t.x, t.y, t.z)));
+    group.add(mesh);
+  }
+
+  // 7) Cami kubbeleri
+  for (const d of domes) {
+    const mesh = new THREE.Mesh(
+      new THREE.SphereGeometry(1, 28, 14, 0, Math.PI * 2, 0, Math.PI / 2),
+      new THREE.MeshStandardMaterial({ color: 0x7d8d97, roughness: 0.45, metalness: 0.35 })
+    );
+    mesh.scale.set(d.r, d.h, d.r);
+    mesh.position.set(d.x, d.y, d.z);
+    mesh.castShadow = true;
+    group.add(mesh);
   }
 
   return group;

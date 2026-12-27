@@ -2,8 +2,11 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { RealWorldFlightEngine } from "/static/flight_engine.js?v=10";
-import { LivingWorldProps } from "/static/world_props.js?v=10";
-import { buildRealisticBuildings } from "/static/building_builder.js?v=2";
+import { LivingWorldProps, setPropsTheme } from "/static/world_props.js?v=11";
+import { buildRealisticBuildings } from "/static/building_builder.js?v=4";
+import { applyMetroCutouts, buildMetroStations, setMetroCutouts, setMetroTheme } from "/static/metro_station.js?v=2";
+import { MapLabels, buildStreets, collectMapLabels, setStreetTheme } from "/static/streets.js?v=1";
+import { paintGround, setGroundUv } from "/static/ground_cover.js?v=1";
 
 // =============================================================================
 // 1. Yardımcı Dönüşümler: ENU (x=Doğu, y=Kuzey, z=İrtifa) -> Three.js (Y-Up)
@@ -20,6 +23,9 @@ function radToDeg(r) {
 // 2. Three.js Sahne, Kamera, Atmosfer ve Işıklar
 // =============================================================================
 const container = document.getElementById("viewport");
+const chkDay = document.getElementById("chk-day");
+const chkNames = document.getElementById("chk-names");
+const chkGrid = document.getElementById("chk-grid");
 const scene = new THREE.Scene();
 
 const NIGHT_BG = 0x070d1a;
@@ -68,6 +74,7 @@ const terrainGroup = new THREE.Group();
 scene.add(terrainGroup);
 
 let campusMapData = null;
+let groundPaint = null; // uydu + OSM alanlarından boyanan zemin dokusu
 let terrainEnabled = true;
 
 function sampleTerrainZ(x, y) {
@@ -165,16 +172,24 @@ function buildTerrainMeshAndGrid(isDay) {
   geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
   geo.computeVertexNormals();
 
+  if (!groundPaint && campusMapData) groundPaint = paintGround(campusMapData);
   const groundMat = new THREE.MeshStandardMaterial({
-    vertexColors: true,
-    roughness: 0.92,
-    metalness: 0.04,
+    vertexColors: !groundPaint,
+    roughness: 0.95,
+    metalness: 0.0,
   });
+  if (groundPaint) {
+    setGroundUv(geo, groundPaint.win);
+    groundMat.map = groundPaint.texture;
+    groundMat.color.setHex(isDay ? 0xffffff : 0x4a5a74);
+  }
+  applyMetroCutouts(groundMat); // metro merdiven boşluklarında zemini aç
   const terrainMesh = new THREE.Mesh(geo, groundMat);
   terrainMesh.receiveShadow = true;
   terrainGroup.add(terrainMesh);
 
   // Eğime tam oturan 3D Konformal Grid
+  if (chkGrid && !chkGrid.checked) return;
   const gridMinX = -350;
   const gridMaxX = 850;
   const gridMinY = -340;
@@ -224,23 +239,6 @@ function buildTerrainMeshAndGrid(isDay) {
     terrainGroup.add(new THREE.LineSegments(majorGeo, majorMat));
   }
 
-  // Balçova / İEÜ gerçek yol ve yokuş etiketleri (Copernicus EU-DEM kotlarıyla)
-  if (terrainEnabled && campusMapData?.terrain) {
-    const landmarks = [
-      { text: "Çağdaş Cd. (%20.5 Yokuş)", x: -18, y: 320, border: "#f59e0b" },
-      { text: "Çağdaş Cd. Üst (%20.3)", x: 78, y: -17, border: "#f59e0b" },
-      { text: "Sakarya Cd. (Üst Kot)", x: -110, y: -112, border: "#38bdf8" },
-      { text: "İEÜ Kampüsü", x: -45, y: 20, border: "#a855f7" },
-    ];
-    for (let i = 0; i < landmarks.length; i++) {
-      const lm = landmarks[i];
-      const gz = sampleTerrainZ(lm.x, lm.y);
-      const sp = makeLabelSprite(lm.text, "rgba(15, 23, 42, 0.82)", lm.border);
-      sp.scale.set(34, 8.5, 1);
-      sp.position.copy(enuToThree(lm.x, lm.y, gz + 34));
-      terrainGroup.add(sp);
-    }
-  }
 }
 
 function applyTheme(isDay) {
@@ -253,6 +251,9 @@ function applyTheme(isDay) {
   hemiLight.intensity = isDay ? 1.15 : 0.95;
   dirLight.intensity = isDay ? 1.65 : 1.25;
   buildingThemeUniforms.uIsDay.value = isDay ? 1.0 : 0.0;
+  setMetroTheme(isDay);
+  setStreetTheme(isDay);
+  setPropsTheme(isDay);
   buildTerrainMeshAndGrid(isDay);
 }
 
@@ -315,6 +316,8 @@ const cityGroup = new THREE.Group();
 scene.add(cityGroup);
 
 const worldProps = new LivingWorldProps(scene);
+const mapLabels = new MapLabels(scene);
+let streetNamesGroup = null;
 
 // Kamera-Drone arasındaki binaları anlık şeffaflaştıran (X-Ray) shader uniform'ları
 const xrayUniforms = {
@@ -369,81 +372,19 @@ function buildCampusGeometry(mapData) {
     buildingById,
   });
   cityGroup.add(buildingsGroup);
+  cityGroup.add(buildMetroStations(mapData.metro_stations || [], sampleTerrainZ));
 
-  // Yolları çiz (OSM highway — araç yolları ve kampüs yaya yolları/merdivenler ayrı tonlarda)
-  const roads = mapData.roads || [];
-  const asphaltVerts = [];
-  const walkwayVerts = [];
-  const WALKWAY_TYPES = new Set(["footway", "steps", "pedestrian", "path", "cycleway"]);
-  for (let i = 0; i < roads.length; i++) {
-    const r = roads[i];
-    const pts = r.points;
-    if (!pts || pts.length < 2) continue;
-    const isWalk = WALKWAY_TYPES.has(r.type);
-    const targetVerts = isWalk ? walkwayVerts : asphaltVerts;
-    const zLift = isWalk ? 0.19 : 0.14;
-    const hw = (r.width || 5.0) * 0.5;
-    for (let k = 0; k < pts.length - 1; k++) {
-      const [x1, y1] = pts[k];
-      const [x2, y2] = pts[k + 1];
-      const len = Math.hypot(x2 - x1, y2 - y1);
-      if (len < 0.5) continue;
-      const nx = -(y2 - y1) / len;
-      const ny = (x2 - x1) / len;
-      const subSegs = Math.max(1, Math.ceil(len / 14.0));
-      for (let s = 0; s < subSegs; s++) {
-        const t0 = s / subSegs;
-        const t1 = (s + 1) / subSegs;
-        const ax = x1 + (x2 - x1) * t0;
-        const ay = y1 + (y2 - y1) * t0;
-        const bx = x1 + (x2 - x1) * t1;
-        const by = y1 + (y2 - y1) * t1;
-
-        const aLx = ax + nx * hw, aLy = ay + ny * hw;
-        const aRx = ax - nx * hw, aRy = ay - ny * hw;
-        const bLx = bx + nx * hw, bLy = by + ny * hw;
-        const bRx = bx - nx * hw, bRy = by - ny * hw;
-
-        const zAL = sampleTerrainZ(aLx, aLy) + zLift;
-        const zAR = sampleTerrainZ(aRx, aRy) + zLift;
-        const zBL = sampleTerrainZ(bLx, bLy) + zLift;
-        const zBR = sampleTerrainZ(bRx, bRy) + zLift;
-
-        targetVerts.push(
-          aLx, zAL, -aLy, aRx, zAR, -aRy, bLx, zBL, -bLy,
-          bLx, zBL, -bLy, aRx, zAR, -aRy, bRx, zBR, -bRy
-        );
-      }
-    }
-  }
-  if (asphaltVerts.length > 0) {
-    const roadGeo = new THREE.BufferGeometry();
-    roadGeo.setAttribute("position", new THREE.Float32BufferAttribute(asphaltVerts, 3));
-    roadGeo.computeVertexNormals();
-    const roadMat = new THREE.MeshStandardMaterial({
-      color: 0x1f2b3d,
-      roughness: 0.92,
-      metalness: 0.06,
-      side: THREE.DoubleSide,
-    });
-    const roadMesh = new THREE.Mesh(roadGeo, roadMat);
-    roadMesh.receiveShadow = true;
-    cityGroup.add(roadMesh);
-  }
-  if (walkwayVerts.length > 0) {
-    const walkGeo = new THREE.BufferGeometry();
-    walkGeo.setAttribute("position", new THREE.Float32BufferAttribute(walkwayVerts, 3));
-    walkGeo.computeVertexNormals();
-    const walkMat = new THREE.MeshStandardMaterial({
-      color: 0x475569,
-      roughness: 0.9,
-      metalness: 0.04,
-      side: THREE.DoubleSide,
-    });
-    const walkMesh = new THREE.Mesh(walkGeo, walkMat);
-    walkMesh.receiveShadow = true;
-    cityGroup.add(walkMesh);
-  }
+  // Sokaklar, kaldırımlar, tabelalar (streets.js)
+  const isFree = (x, y) => flightEngine.index.queryRadius(x, y, 1).every((b) => {
+    const [x0, y0, x1, y1] = b.bbox;
+    return x < x0 - 0.5 || x > x1 + 0.5 || y < y0 - 0.5 || y > y1 + 0.5;
+  });
+  const streets = buildStreets(mapData, sampleTerrainZ, isFree);
+  streetNamesGroup = streets.namesGroup;
+  streetNamesGroup.visible = chkNames.checked;
+  cityGroup.add(streets.group);
+  mapLabels.enabled = chkNames.checked;
+  mapLabels.set(collectMapLabels(mapData, sampleTerrainZ));
 }
 
 function updateBuildingHighlights(activeIds) {
@@ -951,7 +892,6 @@ const chkLidar = document.getElementById("chk-lidar");
 const chkWind = document.getElementById("chk-wind");
 const chkTerrain = document.getElementById("chk-terrain");
 const chkCompareRoute = document.getElementById("chk-compare-route");
-const chkDay = document.getElementById("chk-day");
 const connInput = document.getElementById("conn-input");
 const btnConnect = document.getElementById("btn-connect");
 const btnDisconnect = document.getElementById("btn-disconnect");
@@ -1095,6 +1035,7 @@ async function loadCampusMap() {
     const res = await fetch("/api/map/campus");
     const data = await res.json();
     campusMapData = data;
+    setMetroCutouts(data.metro_stations || []);
     flightEngine.setBuildings(data.buildings || []);
     naiveEngine.setBuildings(data.buildings || []);
     flightEngine.setTerrain(data.terrain || null);
@@ -1104,7 +1045,7 @@ async function loadCampusMap() {
     buildTerrainMeshAndGrid(chkDay.checked);
     updateCompassPositions();
     buildCampusGeometry(data);
-    worldProps.build(data, flightEngine.index, sampleTerrainZ);
+    worldProps.build(data, sampleTerrainZ);
     updateMapStatsPill();
   } catch (err) {
     mapStatsPill.textContent = "OSM Map Failed";
@@ -1237,7 +1178,7 @@ if (chkTerrain) {
     updateCompassPositions();
     if (campusMapData) {
       buildCampusGeometry(campusMapData);
-      worldProps.build(campusMapData, flightEngine.index, sampleTerrainZ);
+      worldProps.build(campusMapData, sampleTerrainZ);
       updateMapStatsPill();
     }
     if (currentMission) {
@@ -1247,6 +1188,12 @@ if (chkTerrain) {
     setStatus(terrainEnabled ? "Balçova EU-DEM 3D Terrain Slope ENABLED." : "Flat ground mode enabled.");
   });
 }
+chkNames.addEventListener("change", () => {
+  mapLabels.enabled = chkNames.checked;
+  if (streetNamesGroup) streetNamesGroup.visible = chkNames.checked;
+});
+chkGrid.addEventListener("change", () => buildTerrainMeshAndGrid(chkDay.checked));
+
 chkDay.addEventListener("change", () => {
   applyTheme(chkDay.checked);
 });
@@ -1790,6 +1737,7 @@ function animate() {
 
   controls.update();
   updateHud();
+  mapLabels.update(camera, window.innerHeight, window.innerWidth, sampleTerrainZ(camera.position.x, -camera.position.z), performance.now());
   renderer.render(scene, camera);
 }
 
@@ -1802,6 +1750,7 @@ window.addEventListener("resize", () => {
 // Başlangıç (önce harita & Balçova DEM, sonra görevler!)
 (async () => {
   await loadCampusMap();
+  applyTheme(chkDay.checked);
   await loadMissionsList();
   connectWebSocket();
   animate();
