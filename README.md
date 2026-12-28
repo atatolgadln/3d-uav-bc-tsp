@@ -68,6 +68,20 @@ http://127.0.0.1:8766
 
 ---
 
+## Telefon Sürümü (Sunucusuz)
+
+`mobile_sim/` klasörü, 3D simülatörün Python sunucusu gerektirmeyen telefon sürümüdür. Dikey ve yatay ekran düzeni vardır. Herhangi bir statik sunucuyla açılır:
+
+```bash
+python -m http.server 8080 --directory mobile_sim
+```
+
+- **Random 3D Scenario** yeni problem çözmez, aynı MILP modeliyle önceden çözülmüş 32 senaryodan birini açar.
+- MAVLink / SITL bağlantısı yoktur.
+- `web_sim/` veya harita değişirse `python tools/mobile/generate_data.py` ve ardından `python tools/mobile/build.py` ile yeniden üretilir. `mobile_sim/` içindeki dosyaları elle düzenleme.
+
+---
+
 ## Proje Yapısı
 
 ```text
@@ -85,6 +99,8 @@ opti_project/
 │   ├── style.css                # Modern HUD stilleri
 │   ├── app.js                   # Three.js 3D sahne, OSM binaları, LiDAR görselleştirme
 │   └── flight_engine.js         # 6-DOF uçuş fiziği, LiDAR engel kaçınma & batarya failsafe
+├── mobile_sim/                  # Sunucusuz telefon sürümü (üretilmiş dosyalar)
+├── tools/mobile/                # Telefon sürümünü üreten betikler
 ├── missions/
 │   ├── ieu_campus_3d.osm        # İEÜ / Balçova OpenStreetMap 3D harita verisi
 │   ├── scenario1_full_tour.plan

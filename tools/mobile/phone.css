@@ -1,0 +1,79 @@
+
+/* ===== Tek sayfa / telefon sürümü ===== */
+[hidden] { display: none !important; }
+#loading {
+  position: fixed; inset: 0; z-index: 50; display: grid; place-items: center;
+  padding: 24px; text-align: center; background: var(--bg-dark); color: var(--text-main); font-size: 17px;
+}
+.cam-row { display: flex; gap: 8px; }
+#viewport { touch-action: none; }
+
+@media (max-width: 760px), (max-height: 500px) {
+  :root {
+    --l: max(8px, env(safe-area-inset-left)); --r: max(8px, env(safe-area-inset-right));
+    --t: max(8px, env(safe-area-inset-top)); --b: max(8px, env(safe-area-inset-bottom));
+  }
+  #viewport { height: 100%; }
+  .hud-panel { padding: 8px 10px; border-radius: 10px; backdrop-filter: none; }
+  button, .speed-select, select { min-height: 44px; touch-action: manipulation; }
+  select, .speed-select { font-size: 16px; }
+
+  .maneuver-banner {
+    top: var(--t); left: var(--l); right: calc(var(--r) + 56px); transform: none;
+    min-height: 46px; gap: 8px; border-radius: 10px; font-size: 12px; letter-spacing: 0; padding: 6px 10px;
+  }
+  .maneuver-banner .pulse-dot { flex: none; }
+  #maneuver-text { flex: 1; min-width: 0; line-height: 1.25; }
+  #map-stats-pill { display: none; }
+
+  /* Ayarlar: kapalıyken tek düğme, açıkken tam genişlik */
+  #left-panel { top: var(--t); left: var(--l); right: var(--r); width: auto; max-height: calc(100% - var(--t) - var(--b) - 122px); background: rgba(12, 18, 32, 0.96); }
+  #left-panel .panel-header { position: sticky; top: -8px; margin: -8px 0 0; padding: 6px 0; background: #0c1220; z-index: 1; }
+  #left-panel.collapsed { left: auto; width: 48px; padding: 0; }
+  #left-panel.collapsed .panel-title, #left-panel.collapsed #source-badge { display: none; }
+  #left-panel.collapsed .panel-header { position: static; margin: 0; padding: 0; background: none; }
+  .icon-btn { min-width: 46px; font-size: 14px; }
+  #left-panel.collapsed .panel-header > div { width: 100%; }
+  #left-panel.collapsed .icon-btn { width: 46px; padding: 0; border: 0; }
+  .toggle-row { min-height: 38px; font-size: 14px; }
+  .toggle-row input[type="checkbox"] { width: 20px; height: 20px; }
+
+  /* Canlı veriler: yan yana iki özet; başlığa dokununca açılır */
+  #opt-telemetry-panel, #right-panel {
+    top: calc(var(--t) + 54px); width: auto; gap: 5px; padding: 6px 8px;
+    max-height: calc(100% - var(--t) - var(--b) - 176px); background: rgba(12, 18, 32, 0.8);
+  }
+  #opt-telemetry-panel { left: var(--l); right: calc(50% + 3px); }
+  #right-panel { right: var(--r); left: calc(50% + 3px); }
+  #left-panel:not(.collapsed) ~ #right-panel { display: none; }
+  #opt-telemetry-panel .panel-header, #right-panel .panel-header { cursor: pointer; padding-bottom: 4px; min-height: 30px; }
+  #opt-telemetry-panel .panel-title, #right-panel .panel-title { font-size: 12px; letter-spacing: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #opt-arm-badge, #arm-badge { display: none; }
+  #opt-telemetry-panel:not(.open) > .metric, #right-panel:not(.open) > .metric { display: none; }
+  .telemetry-grid { gap: 4px; }
+  .telemetry-grid .metric { padding: 3px 6px; min-width: 0; }
+  .telemetry-grid .metric-label { font-size: 10px; text-transform: none; letter-spacing: 0; white-space: nowrap; }
+  .telemetry-grid .metric-val { font-size: 13px !important; margin-top: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  :not(.open) > .telemetry-grid .metric-sub { display: none; }
+  :not(.open) > .telemetry-grid .metric:nth-child(6), :not(.open) > .telemetry-grid .metric:nth-child(1) { display: none; }
+  .obs-row { flex-wrap: wrap; }
+
+  #bottom-bar { left: var(--l); right: var(--r); bottom: var(--b); transform: none; flex-wrap: wrap; gap: 6px; padding: 6px; }
+  #bottom-bar .bar-divider { display: none; }
+  .speed-select { min-width: 64px; }
+  .cam-row { flex: 1 0 100%; gap: 6px; overflow-x: auto; scrollbar-width: none; }
+  .cam-row button { flex: 1 0 auto; }
+}
+@media (max-width: 480px) {
+  .maneuver-banner { font-size: 11px; }
+  #m-e-save { font-size: 10px; padding: 2px 6px; }
+}
+@media (max-height: 500px) {
+  #bottom-bar { flex-wrap: nowrap; }
+  .cam-row { flex: 1 1 0; min-width: 0; }
+  #bottom-bar > button { flex: none; }
+  #left-panel { max-height: calc(100% - var(--t) - var(--b) - 66px); }
+  #opt-telemetry-panel, #right-panel { max-height: calc(100% - var(--t) - var(--b) - 120px); }
+  #opt-telemetry-panel { right: auto; width: 210px; }
+  #right-panel { left: auto; width: 210px; }
+}
